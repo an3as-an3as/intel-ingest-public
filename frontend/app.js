@@ -6,9 +6,11 @@ import { wireStreamTutorial } from './stream-tutorial.js';
 import { keywordTranslationForm, readKeywordTranslation, wireKeywordTranslation } from './keyword-translation.js';
 import { createWireframeGlobe, eventDetailsHtml, validLocation } from './wireframe-globe.js';
 import { renderModelSettings } from './models.js';
+import { sourceBadge, renderSourcesPanel, renderSourceSettings } from './sources.js';
 import { applyTheme, storedTheme, renderBrand, summaryBrandHtml, renderAppearanceSettings } from './appearance.js';
 import { renderOverview } from './overview.js';
 import { pipelineStatusHtml } from './pipeline-status.js';
+import { summaryEvents, renderSummaryMap, summaryMapEnabled, storeSummaryMapEnabled } from './summary-map.js';
 import { enhanceMultiSelects, nativeFilterForm, readNativeFilters, queryPreviewText } from './filters.js';
 
 // Intel Ingest – single-page UI (no build step). Hash routes:
@@ -127,7 +129,7 @@ function articleCard(a, { compact = false } = {}) {
     <h3><a href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a></h3>
     <div class="meta">
       <span title="${esc(a.published_at)}">${ago(a.published_at)}</span>
-      <span>${esc(a.source_domain || "")}</span>
+      <span>${esc(a.source_domain || "")}</span>${sourceBadge(a.source_label, esc)}
       ${loc ? `<span>${loc}</span>` : ""}
       ${a.event_type ? `<span>${esc(evLabel(a.event_type))}</span>` : ""}
     </div>
@@ -274,17 +276,18 @@ async function renderDashboard(setId) {
       <div class="card globe-card"><div class="row pad globe-toolbar"><h2>Event globe</h2><span class="muted small" id="map-note"></span><span class="spacer"></span>
           <button data-dashboard-globe-action="left" aria-label="Rotate globe left">←</button><button data-dashboard-globe-action="right" aria-label="Rotate globe right">→</button>
           <button data-dashboard-globe-action="in" aria-label="Zoom in on globe">+</button><button data-dashboard-globe-action="out" aria-label="Zoom out on globe">−</button><button data-dashboard-globe-action="reset">Reset view</button></div>
-        <div id="map" class="wireframe-globe" role="img" aria-label="Wireframe event globe with coloured event dots. Drag to rotate, scroll to zoom, or use the buttons above."></div>
+        <div id="map" class="wireframe-globe" role="group" aria-label="Wireframe event globe with coloured event dots. Drag to rotate, scroll to zoom, or use the buttons above."></div>
         <div class="pad small muted">Numbers show how many articles are grouped at a place; dots grow to a fixed size, then only the number increases. Zoom in to separate nearby reports. Locations are model-estimated and approximate. <span id="nogeo"></span></div>
         <div id="dashboard-globe-selection" class="pad small globe-selection" aria-live="polite">Click a dot to inspect its reports.</div></div>
       <div class="card"><div class="row pad" style="padding-bottom:0"><h2>Reporting</h2><span class="muted small" id="list-note"></span></div>
         <div class="dash-list" id="dash-list"></div></div>
     </div>
+    <div class="card pad" id="sources-panel" style="margin-bottom:14px"></div>
     <div class="card pad" id="summaries-panel"></div>`;
 
   const host = $('#map'), selection = $('#dashboard-globe-selection');
   dashState.map?.dispose();
-  const map = createWireframeGlobe(host, {esc,
+  const map = createWireframeGlobe(host, {esc, safeUrl,
     onSelect: point => { selection.innerHTML = eventDetailsHtml(point, esc, safeUrl); },
     onChange: ({points, reportCount}) => { if(host.isConnected) $('#map-note').textContent = `${reportCount} geolocated · ${points.length} area${points.length === 1 ? '' : 's'}`; },
   });
@@ -354,6 +357,7 @@ async function renderDashboard(setId) {
   if (!host.isConnected) return;
   await processing();
   if (!host.isConnected) return;
+  renderSourcesPanel({api, esc, toast, set, windowSize: dashState.window, onChange: load}, $('#sources-panel')).catch(() => {});
   renderSummaries(set);
   every(10000, () => processing().catch(() => {}));
   every(30000, load);
@@ -362,10 +366,12 @@ async function renderDashboard(setId) {
 // ---------- summaries ----------
 function renderReport(summary) {
   const refs = summary.references || {};
+  const numbers=new Map(summaryEvents(summary).filter(event=>event.located).map(event=>[event.id,event.number]));
   let html = DOMPurify.sanitize(marked.parse(summary.content || ""));
   html = html.replace(/\[(A\d+)\]/g, (m, id) => {
     const r = refs[id];
-    return r ? `<a class="cite" href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer" title="${esc(r.title)} — ${esc(r.source || "")}, ${fmtDate(r.date, false)}">[${id}]</a>` : m;
+    const number=numbers.get(id);
+    return r ? `<a class="cite" href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener noreferrer" title="${number?`Map point ${number}: `:''}${esc(r.title)} — ${esc(r.source || "")}, ${fmtDate(r.date, false)}">[${id}]${number?`<span class="summary-cite-number">${number}</span>`:''}</a>` : m;
   });
   return html;
 }
@@ -391,12 +397,33 @@ async function renderSummaries(set) {
     dashState.summaryId = id;
     $("#sum-list").querySelectorAll("button").forEach((b) => b.classList.toggle("on", Number(b.dataset.id) === id));
     const s = await api(`/api/summaries/${id}`);
+    if(!panel.isConnected||dashState.summaryId!==id) return;
+    const mapEnabled=summaryMapEnabled();
+    const hasMap=s.status==='done'&&summaryEvents(s).some(event=>event.located);
     const head = summaryBrandHtml(state.meta?.branding, set.name, esc) + `<div class="row small muted"><span>${fmtDate(s.period_start, false)} – ${fmtDate(s.period_end, false)}</span>
       <span>${s.article_count} reports reviewed</span><span>${esc(s.model || "")}</span><span class="spacer"></span>
-      <button data-del class="danger">Delete</button></div>${s.status === 'done' ? `<div class="row summary-exports small"><b>Export:</b>${[['html','HTML'],['md','Markdown'],['txt','Plain text'],['json','JSON']].map(([format,label]) => `<a class="btn" href="/api/summaries/${s.id}/export?format=${format}" download>${label}</a>`).join('')}<span class="faint">HTML is self-contained and can be printed to PDF.</span></div>` : ''}`;
+      <button data-del class="danger">Delete</button></div>${s.status === 'done' ? `<div class="row summary-exports small"><b>Export:</b>${[['html','HTML'],['md','Markdown'],['txt','Plain text'],['json','JSON']].map(([format,label]) => `<a class="btn" data-summary-export="${format}" href="/api/summaries/${s.id}/export?format=${format}&include_map=${mapEnabled}" download>${label}</a>`).join('')}<span class="faint">HTML includes the enabled map and can be printed to PDF.</span></div>` : ''}`;
+    const mapToggle=hasMap?`<label class="inline small summary-map-toggle"><input type="checkbox" id="summary-map-toggle" aria-controls="summary-event-map" ${mapEnabled?'checked':''}> Show event map</label>`:'';
     if (s.status === "pending") $("#sum-view").innerHTML = head + `<p class="muted">Writing summary… queued for the worker; generation can take a minute or two. Check Settings → Pipeline if it stays pending.</p>`;
     else if (s.status === "failed") $("#sum-view").innerHTML = head + `<p style="color:var(--status-critical)">Failed: ${esc(s.error)}</p><button data-retry-summary>Retry summary (uses API credits)</button>`;
-    else $("#sum-view").innerHTML = head + `<p class="small faint">Machine-generated from open-source reporting. Source reliability is unverified; check cited reports before relying on a judgment.</p>` + renderReport(s);
+    else $("#sum-view").innerHTML = head + mapToggle + `<p class="small faint">Machine-generated from open-source reporting. Source reliability is unverified; check cited reports before relying on a judgment.</p>` + renderReport(s);
+    const report=$('#sum-view');
+    report.classList.toggle('summary-map-hidden',!mapEnabled);
+    if(hasMap) {
+      const mapHost=document.createElement('section');mapHost.id='summary-event-map';
+      const toggle=$('#summary-map-toggle');
+      toggle.onchange=()=>{
+        report.classList.toggle('summary-map-hidden',!toggle.checked);
+        storeSummaryMapEnabled(toggle.checked);
+        report.querySelectorAll('[data-summary-export]').forEach(link=>{
+          link.href=`/api/summaries/${s.id}/export?format=${link.dataset.summaryExport}&include_map=${toggle.checked}`;
+        });
+      };
+      const sections=report.querySelectorAll('h2');
+      // Insert after the executive summary (before the next report section).
+      if(sections.length>1) sections[1].before(mapHost);else report.append(mapHost);
+      renderSummaryMap(mapHost,s,{esc,safeUrl});
+    }
     const retryButton = $('#sum-view [data-retry-summary]');
     if (retryButton) retryButton.onclick = async () => {
       if (!confirm('Retry this summary? This makes another paid model call.')) return;
@@ -431,7 +458,7 @@ async function renderSummaries(set) {
 // ================= SETTINGS =================
 async function renderSettings(tab = "pirs") {
   view.innerHTML = `<div class="row" style="margin-bottom:12px"><h1>Settings</h1><span class="spacer"></span><a class="btn" href="#/setup">Create dashboard with guided setup</a></div>
-    <div class="tabs seg">${[["pirs", "Intelligence requirements"], ["profiles", "Ingest profiles"], ["models", "Models"], ["appearance", "Appearance"], ["pipeline", "Pipeline"]]
+    <div class="tabs seg">${[["pirs", "Intelligence requirements"], ["profiles", "Ingest profiles"], ["models", "Models"], ["sources", "Sources"], ["appearance", "Appearance"], ["pipeline", "Pipeline"]]
       .map(([k, l]) => `<button class="${k === tab ? "on" : ""}" onclick="location.hash='#/settings/${k}'">${l}</button>`).join("")}</div>
     <div id="settings-body"></div>`;
   const body = $("#settings-body");
@@ -439,6 +466,7 @@ async function renderSettings(tab = "pirs") {
   if (tab === "profiles") return settingsProfiles(body);
   if (tab === "models") return renderModelSettings({api, state, esc, toast}, body);
   if (tab === "appearance") return renderAppearanceSettings({api, state, esc, toast}, body);
+  if (tab === "sources") return renderSourceSettings({api, esc, toast, state}, body);
   await settingsPipeline(body);
   every(10000, async () => {
     const panel = $('#pipeline-health', body);

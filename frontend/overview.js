@@ -14,7 +14,7 @@ export async function renderOverview({api,view,esc,safeUrl,sparkline,trendBadge,
     <div class="overview-grid"><section class="card globe-card"><div class="row pad globe-toolbar"><h2>Global reporting</h2><span class="spacer"></span>
       <button data-globe-action="left" aria-label="Rotate globe left">←</button><button data-globe-action="right" aria-label="Rotate globe right">→</button>
       <button data-globe-action="in" aria-label="Zoom in on globe">+</button><button data-globe-action="out" aria-label="Zoom out on globe">−</button><button data-globe-action="reset">Reset view</button></div>
-      <div id="overview-globe" class="wireframe-globe" role="img" aria-label="Interactive wireframe globe on a starfield; coloured dots show geolocated articles per dashboard. Drag to rotate, scroll to zoom, or use the buttons above."></div>
+      <div id="overview-globe" class="wireframe-globe" role="group" aria-label="Interactive wireframe globe on a starfield; coloured dots show geolocated articles per dashboard. Drag to rotate, scroll to zoom, or use the buttons above."></div>
       <div class="pad"><p id="globe-status" class="small muted" role="status">Loading reporting…</p><label class="inline"><input type="checkbox" id="globe-rotate"> Slowly rotate globe</label>
       <p class="small faint">Dot colours identify dashboards. Numbers show how many articles are grouped at a place; dots grow up to a fixed size, then only the number increases. Zoom in to separate nearby locations. Locations are model-estimated and approximate. The period buttons change both the graphs and the dots.</p>
       <div id="globe-selection" class="small globe-selection" aria-live="polite">Click a dot to inspect its source reports. Reports without coordinates remain included in the graphs.</div></div></section>
@@ -26,7 +26,7 @@ export async function renderOverview({api,view,esc,safeUrl,sparkline,trendBadge,
     const visible=data.dashboards.filter(d=>!hidden.has(d.id)),limited=visible.some(d=>d.points_truncated);
     status.textContent=`${labels[data.window]}: ${reportCount} geolocated articles at ${points.length} map dots from ${visible.length} dashboard${visible.length===1?'':'s'}.${limited?` Very large period: the globe shows the latest ${data.point_limit_per_dashboard.toLocaleString()} geolocated articles per dashboard; graphs count all.`:''}${!visible.length?' Enable a dashboard overlay to plot articles.':''}`;
   };
-  const map=createWireframeGlobe(host,{esc,onChange:paintStatus,
+  const map=createWireframeGlobe(host,{esc,safeUrl,onChange:paintStatus,
     onSelect:point=>{selection.innerHTML=eventDetailsHtml(point,esc,safeUrl);},
     onError:()=>{controls.disabled=true;}});
   const updatePoints=()=>{

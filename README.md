@@ -32,6 +32,8 @@ results on an interactive globe with trends, feeds and cited period summaries.
   separately for classification and summaries. Keys stay on your server.
 - **Guided stream setup.** Pick event categories, regions (e.g. *Armed conflict in Europe and Asia*) and
   languages; English keywords also find non-English reporting via translated-content search.
+- **Source control.** See which outlets feed each dashboard, spot state-affiliated media and
+  documented disinformation networks, and hide or block sources per dashboard or everywhere.
 - **Make it yours.** Light and dark themes, your own logo and a custom app name.
 - **Built to be safe to run.** New streams start paused, request and credit ceilings, previews before any paid
   call, deduplication so articles are classified once, and restart-safe background processing.

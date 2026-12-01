@@ -15,6 +15,7 @@ from ..models import Article, ArticleFingerprint, ArticleProfile, IngestRun, Ing
 from ..sources import SOURCES, SourceError
 from ..sources.base import FetchResult, QueryBudgetError
 from ..sources.gdelt import GdeltRateLimited
+from ..source_policy import blocked_everywhere
 from .deduplication import VERSION, legacy_title_hash, recent_title_matches, title_hash
 
 log = logging.getLogger(__name__)
@@ -163,7 +164,9 @@ def _store_articles(s, profile, raws, run, now):
             article = Article(url=url, title=raw.title[:2000], title_hash=legacy_title_hash(raw.title),
                               description=raw.description, body=raw.body, source_domain=raw.source_domain,
                               source_country=raw.source_country, language=raw.language, image_url=raw.image_url,
-                              published_at=min(raw.published_at, now), ingested_at=now, profile_id=profile.id)
+                              published_at=min(raw.published_at, now), ingested_at=now, profile_id=profile.id,
+                              # Sources blocked everywhere are stored but never classified.
+                              status='blocked' if blocked_everywhere(s, raw.source_domain) else 'pending')
             s.add(article)
             s.flush()
             s.add(ArticleFingerprint(article_id=article.id, version=VERSION, digest=digest))

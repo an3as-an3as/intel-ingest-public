@@ -12,11 +12,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, ValidationInfo, model_validator
 from typing import Literal
-from sqlalchemy import Text, and_, cast, func, or_, select, update
+from sqlalchemy import Text, and_, cast, delete, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from .config import get_settings
-from . import model_settings, model_providers, branding
+from . import model_settings, model_providers, branding, source_policy
 from .dashboard_setup import DashboardSetupIn, compile_dashboard
 from .pipeline.classify import build_system_prompt
 from .db import get_db, init_db
@@ -34,7 +34,7 @@ from .sources.content_matching import settings as content_matching_settings
 from .sources import keyword_translation
 from .sources.newscatcher_filters import filter_metadata, validate_native_filters
 from .sources.options import COUNTRIES, EVENT_QUERIES, ingestion_options
-from .pipeline.scope import dashboard_scope, profile_scope
+from .pipeline.scope import dashboard_scope, dashboard_streams, profile_scope
 from .taxonomy import EVENT_TYPE_LABELS, REGION_LABELS
 
 _here = Path(__file__).resolve().parent
@@ -95,6 +95,7 @@ def ser_article(a: Article) -> dict:
     return {
         "id": a.id, "url": a.url, "title": a.title, "summary": a.ai_summary or a.description,
         "source_domain": a.source_domain, "source_country": a.source_country, "language": a.language,
+        "source_label": source_policy.label_for(a.source_domain),
         "image_url": a.image_url, "published_at": a.published_at.isoformat(), "status": a.status,
         "event_type": a.event_type, "region": a.region, "countries": a.countries or [],
         "location_name": a.location_name, "lat": a.lat, "lon": a.lon, "geo_precision": a.geo_precision,
@@ -604,6 +605,7 @@ def update_set(sid: int, body: SetIn, db: Session = Depends(get_db)):
 
 @app.delete("/api/pir-sets/{sid}")
 def delete_set(sid: int, db: Session = Depends(get_db)):
+    db.execute(delete(source_policy.SourceBlock).where(source_policy.SourceBlock.scope_id == sid))
     db.delete(_load_set(db, sid)); db.commit()
     return {"ok": True}
 
@@ -659,6 +661,8 @@ def _article_query(*, q=None, profile_id=None, event_type=None, region=None, cou
         stmt = stmt.where(Article.matches.any(ArticlePir.pir_id == pir_id))
     if set_id:
         stmt = stmt.where(Article.matches.any(ArticlePir.pir.has(Pir.set_id == set_id)), dashboard_scope(set_id))
+    else:
+        stmt = stmt.where(source_policy.allowed(None))
     if since:
         stmt = stmt.where(Article.published_at >= since)
     if until:
@@ -666,6 +670,44 @@ def _article_query(*, q=None, profile_id=None, event_type=None, region=None, cou
     if has_geo:
         stmt = stmt.where(and_(Article.lat.is_not(None), Article.lon.is_not(None)))
     return stmt
+
+
+# ---------------- sources: overview, labels and hide/block rules ----------------
+class SourceRuleIn(BaseModel):
+    domain: str = Field(min_length=1, max_length=300)
+    scope: Literal['everywhere', 'dashboard'] = 'dashboard'
+    set_id: int | None = None
+    enabled: bool = True
+
+
+@app.get('/api/source-policy')
+def get_source_policy(db: Session = Depends(get_db)):
+    return source_policy.policy(db)
+
+
+@app.put('/api/source-policy/rules')
+def put_source_rule(body: SourceRuleIn, db: Session = Depends(get_db)):
+    scope_id = 0
+    if body.scope == 'dashboard':
+        if not body.set_id:
+            raise HTTPException(400, 'Choose a dashboard')
+        _load_set(db, body.set_id); scope_id = body.set_id
+    domain = source_policy.STATE if body.domain == 'state_affiliated' else body.domain
+    try:
+        return source_policy.set_rule(db, scope_id, domain, body.enabled)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get('/api/dashboards/{sid}/sources')
+def dashboard_sources(sid: int, window: str = '30d', db: Session = Depends(get_db)):
+    _load_set(db, sid)
+    since = now() - parse_window(window)
+    # Includes hidden sources so they can be reviewed and unhidden.
+    stmt = select(Article.source_domain).where(Article.status == 'enriched', Article.published_at >= since,
+                                               Article.matches.any(ArticlePir.pir.has(and_(Pir.set_id == sid, Pir.active.is_(True)))),
+                                               dashboard_streams(sid))
+    return {**source_policy.source_overview(db, sid, stmt), 'window': window}
 
 
 @app.get("/api/articles")
@@ -712,7 +754,9 @@ def overview(window: Literal['24h', '7d', '30d', '90d'] = '7d', db: Session = De
         geo = (Article.lat.between(-90, 90), Article.lon.between(-180, 180))
         located = db.scalar(select(func.count()).select_from(Article).where(*conditions, *geo))
         rows = db.execute(select(Article.id, Article.title, Article.url, Article.lat, Article.lon,
-                                 Article.published_at, Article.location_name, Article.geo_precision)
+                                 Article.published_at, Article.location_name, Article.geo_precision,
+                                 Article.event_type, Article.source_domain,
+                                 func.substr(func.coalesce(func.nullif(Article.ai_summary, ''), Article.description), 1, 500).label('summary'))
                           .where(*conditions, *geo).order_by(Article.published_at.desc(), Article.id.desc()).limit(scan_limit))
         places = {}
         for row in rows:
@@ -779,18 +823,40 @@ def create_summary(sid: int, body: SummaryIn, db: Session = Depends(get_db)):
     return ser_summary(x)
 
 
+def summary_references(summary: Summary, db: Session) -> dict:
+    # Older summaries predate map metadata. Enrich only the response from stored
+    # articles; never rewrite a completed report or make a model/geocoding call.
+    fields = ('lat', 'lon', 'location_name', 'geo_precision', 'event_type', 'english_description')
+    references = {key: dict(value) for key, value in (summary.references or {}).items()}
+    cited = set(re.findall(r'\[(A[0-9]+)\]', summary.content or ''))
+    ids = {int(key[1:]): key for key in cited if key in references
+           and re.fullmatch(r'A[0-9]{1,10}', key)
+           and not all(field in references[key] for field in fields)}
+    if ids:
+        rows = db.execute(select(Article.id, Article.lat, Article.lon, Article.location_name,
+                                 Article.geo_precision, Article.event_type,
+                                 Article.ai_summary.label('english_description')).where(Article.id.in_(ids)))
+        for row in rows:
+            for field in fields:
+                references[ids[row.id]].setdefault(field, getattr(row, field))
+    return references
+
+
 @app.get("/api/summaries/{xid}")
 def get_summary(xid: int, db: Session = Depends(get_db)):
-    return ser_summary(db.get(Summary, xid) or _404(), full=True)
+    summary = db.get(Summary, xid) or _404()
+    return {**ser_summary(summary, full=True), 'references': summary_references(summary, db)}
 
 
 @app.get('/api/summaries/{xid}/export')
-def export_summary(xid: int, format: Literal['html', 'md', 'txt', 'json'] = 'html', db: Session = Depends(get_db)):
+def export_summary(xid: int, format: Literal['html', 'md', 'txt', 'json'] = 'html',
+                   include_map: bool = True, db: Session = Depends(get_db)):
     summary = db.get(Summary, xid) or _404()
     if summary.status != 'done' or not summary.content:
         raise HTTPException(409, 'Only completed summaries can be exported')
     dashboard = db.get(PirSet, summary.set_id) or _404()
-    content, media, filename = report_export(summary, dashboard.name, format, logo_data_uri=branding.data_uri(db))
+    content, media, filename = report_export(summary, dashboard.name, format, logo_data_uri=branding.data_uri(db),
+                                           include_map=include_map, references=summary_references(summary, db))
     return Response(content, media_type=media, headers={
         'Content-Disposition': f'attachment; filename="{filename}"',
         'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store',

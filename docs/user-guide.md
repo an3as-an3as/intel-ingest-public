@@ -68,7 +68,10 @@ the rotation/zoom/reset buttons. The slow-rotation checkbox is off by default.
 * Events are dots in each dashboard's colour. Nearby articles are grouped per dashboard
   into one dot labelled with the article count; dots grow to a capped size, then only the
   number increases. Dashboards at the same place sit side by side. Zooming in separates
-  nearby locations. Click a dot to see its count and source links.
+  nearby locations. Click a dot to open a compact event card connected to that point.
+  It shows the latest report's title, category, short description, approximate location,
+  date and source link. The card follows the point as the globe moves. Dismiss it with
+  its close button, Escape, or a click outside; source reports remain listed below.
 * Last 24 hours/week/month/quarter means rolling **24 hours/7/30/90 days**, and changes both
   globe reporting and the small graphs (hourly counts for 24 hours, daily otherwise). Trends compare against the preceding equal
   period, using the same 25% / minimum-three-report change threshold as the existing
@@ -92,6 +95,56 @@ separate street/tile map. Its initial view focuses on the matched reporting regi
 PIR selection and time-window filters update both the reporting list and globe.
 Cluster centres summarise nearby locations and do not claim to be exact event sites.
 Repeated reports with identical coordinates remain grouped even when zoomed in.
+
+## Optional maps in intelligence summaries
+
+Completed summaries can show a flat regional map beneath the BLUF. Only geolocated
+reports cited in the **BLUF** receive numbered points; the same numbers appear beside
+those source citations in the report. Reports cited only in later sections do not add
+points. Multiple articles may describe the same real-world event.
+
+Click or keyboard-select a numbered point to see its original headline, a short stored
+English event description, location, date and source link. Missing descriptions are
+labelled rather than translated on demand. **Show event map** toggles the map and its
+number badges; source citations remain visible. The preference is saved in that browser
+and applies across summaries. No map toggle is shown when the BLUF has no usable locations.
+
+The map uses the local Natural Earth basemap, existing citations and stored article
+coordinates. It makes no AI, geocoding or map-tile requests and uses no additional tokens.
+Older summaries are supported by adding missing metadata to the API response from their
+stored articles, without rewriting the report. New summaries retain that metadata with
+their references. The **HTML** export embeds the same BLUF-only map and matching
+reference numbers when **Show event map** is enabled. It is self-contained, works offline,
+and retains the map when printed to PDF. Exported markers link to their source entries,
+which include stored English descriptions when available. Turning the map off also
+omits it from the HTML export. Markdown, plain text and JSON do not contain a visual map.
+
+## Sources: overview, state-affiliated labels and blocking
+
+Each dashboard has a **Sources** panel (below the globe) listing its matched articles by
+source domain for the last week, month or quarter, with article counts and share. Hidden
+sources stay in the list (greyed) so they can be reviewed and shown again.
+
+* **State-affiliated labels.** Articles and source rows from outlets on a curated list
+  (`backend/app/sources/state_affiliated_media.json`) carry a badge: *State-controlled media*,
+  *State-aligned media* or *Documented disinformation network*, with country. Subdomains
+  match their parent domain. Labels describe the outlet, not an individual article, and never
+  hide anything by themselves. Review and extend the list for your own use.
+* **Hide here** removes a source from that dashboard only: requirement cards, trends, globe,
+  reporting list and future summaries. Other dashboards are unaffected.
+* **Hide state-affiliated media on this dashboard** hides every labelled outlet there.
+* **Block everywhere** (dashboard panel or **Settings → Sources**) hides a source on all
+  dashboards, the Articles page and future summaries. New articles from it are stored with
+  status `blocked` and are **not classified**, saving AI costs. **Hide all state-affiliated media
+  everywhere** does the same for every labelled outlet.
+* Nothing is deleted. Removing a rule shows the articles again; unblocking queues held-back
+  articles for classification (AI costs). Existing summaries are not rewritten.
+* To stop *collecting* a source at all (saving NewsCatcher credits), also add it to the stream's
+  NewsCatcher `not_sources` filter under **All native API filters**.
+
+Blocking state media also removes it as evidence for influence/disinformation requirements.
+Consider hiding it only on event-focused dashboards, or adding guidance to those requirements
+that state-media claims alone are not evidence an event occurred.
 
 ## Guided dashboard setup
 

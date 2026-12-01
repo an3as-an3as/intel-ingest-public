@@ -91,6 +91,17 @@ class OverviewExportTests(unittest.TestCase):
         self.assertEqual(sum(series['counts']),day.json()['dashboards'][0]['count'])
         self.assertEqual(self.client.get('/api/overview?window=12h').status_code,422)
 
+    def test_globe_card_metadata_includes_bounded_summary_and_category(self):
+        self.article('AI report',1,self.pa,[self.a1],event_type='civil_unrest',
+                     ai_summary='AI description',description='Raw description',source_domain='example.com')
+        self.article('Raw report',2,self.pa,[self.a1],ai_summary='',description='x'*700)
+        self.db.commit()
+        reports = self.client.get('/api/overview').json()['dashboards'][0]['points'][0]['reports']
+        self.assertEqual(reports[0]['event_type'],'civil_unrest')
+        self.assertEqual(reports[0]['source_domain'],'example.com')
+        self.assertEqual(reports[0]['summary'],'AI description')
+        self.assertEqual(reports[1]['summary'],'x'*500)
+
     def test_equal_reporting_volume_is_stable(self):
         for day in (1,2,10,11):self.article(f'Stable {day}',day,self.pa,[self.a1])
         self.db.commit()
@@ -128,6 +139,58 @@ class OverviewExportTests(unittest.TestCase):
                               'A2':{'url':'javascript:alert(1)','title':'Unsafe URL'},
                               'A3':{'url':'http://[','title':'Malformed URL'}})
         self.db.add(summary);self.db.commit();return summary
+
+    def test_existing_summary_map_metadata_is_read_only_and_uses_stored_english(self):
+        article = self.article('Original foreign headline',1,self.pa,[self.a1],
+                               ai_summary='An English event description.',location_name='City',
+                               geo_precision='city',event_type='civil_unrest')
+        self.db.commit()
+        summary = self.summary(content=f'## BLUF\nEvent [A{article.id}].')
+        key = f'A{article.id}'
+        before = dict(summary.references[key])
+        response = self.client.get(f'/api/summaries/{summary.id}')
+        self.assertEqual(response.status_code,200,response.text)
+        reference = response.json()['references'][key]
+        self.assertEqual((reference['lat'],reference['lon']),(10,20))
+        self.assertEqual(reference['english_description'],'An English event description.')
+        self.assertEqual(reference['event_type'],'civil_unrest')
+        self.assertEqual(reference['title'],before['title'])
+        self.db.expire(summary)
+        self.assertEqual(summary.references[key],before)
+        self.assertNotIn('lat',response.json()['references']['A2'])
+
+    def test_summary_map_keeps_frozen_metadata_and_handles_missing_articles(self):
+        article = self.article('Article',1,self.pa,[self.a1],ai_summary='Updated description')
+        self.db.commit()
+        summary = self.summary()
+        frozen = {**summary.references['A1'],'lat':None,'lon':None,
+                  'english_description':'Frozen English description'}
+        summary.references = {'A1':frozen,'A999999':{'title':'Removed article'}}
+        summary.content = '## BLUF\n[A1][A999999]'
+        self.db.commit()
+        references = self.client.get(f'/api/summaries/{summary.id}').json()['references']
+        self.assertIsNone(references['A1']['lat'])
+        self.assertIsNone(references['A1']['lon'])
+        self.assertEqual(references['A1']['english_description'],'Frozen English description')
+        self.assertNotIn('lat',references['A999999'])
+
+    def test_existing_summary_html_export_enriches_map_without_database_writes(self):
+        article = self.article('Stored article',1,self.pa,[self.a1],ai_summary='Stored English description.')
+        self.db.commit()
+        summary = self.summary(content=f'## BLUF\nEvent [A{article.id}].\n\n## Developments\nDetails.')
+        original = dict(summary.references['A1'])
+        response = self.client.get(f'/api/summaries/{summary.id}/export?format=html&include_map=true')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertIn('<svg xmlns=',response.text)
+        self.assertIn('Stored English description.',response.text)
+        self.assertIn('href="#source-A1"',response.text)
+        self.assertIn("default-src 'none'",response.headers['content-security-policy'])
+        disabled = self.client.get(f'/api/summaries/{summary.id}/export?format=html&include_map=false')
+        self.assertEqual(disabled.status_code,200)
+        self.assertNotIn('<svg',disabled.text)
+        self.assertNotIn('<span class="export-map-number"',disabled.text)
+        self.db.expire(summary)
+        self.assertEqual(summary.references['A1'],original)
 
     def test_summary_exports_preserve_sources_metadata_and_safe_html(self):
         summary = self.summary()

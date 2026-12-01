@@ -137,7 +137,32 @@ export function eventDetailsHtml(point,esc,safeUrl) {
     ${point.count>reports.length||reports.length>20?`<p>Showing the latest ${Math.min(20,reports.length)} of ${point.count} reports here.</p>`:''}${point.dashboard_id!=null?`<a href="#/dash/${point.dashboard_id}">Open dashboard</a>`:''}`;
 }
 
-export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},onError=()=>{}}={}) {
+export function eventCardHtml(point,esc,safeUrl) {
+  const article=[...point.reports].sort((a,b)=>String(b.published_at||'').localeCompare(String(a.published_at||'')))[0]||{};
+  const category=String(article.event_type||'Uncategorized').replace(/_/g,' ');
+  const summary=String(article.summary||article.description||'No description available.');
+  const excerpt=summary.length>240?`${summary.slice(0,237).trimEnd()}…`:summary;
+  return `<div class="globe-event-heading"><span class="globe-event-category">${esc(category)}</span><button type="button" class="globe-event-close" aria-label="Close event card">×</button></div>
+    <h3>${esc(article.title||'Mapped event')}</h3>
+    <p class="globe-event-description">${esc(excerpt)}</p>
+    <p class="globe-event-meta">${esc(article.location_name||'Location approximate')} · ${esc(String(article.published_at||'').slice(0,10)||'Date unavailable')}</p>
+    <p class="globe-event-meta">${esc(article.source_domain||'Source report')} · ${esc(point.dashboard_name)}${point.count>1?` · ${point.count} articles here (latest shown)`:''}</p>
+    <p class="globe-event-note">${point.clustered?'Nearby locations grouped. Zoom in for detail. ':''}Model-estimated location${article.geo_precision?` · ${esc(article.geo_precision)}`:''}.</p>
+    ${article.url?`<a class="globe-event-source" href="${esc(safeUrl(article.url))}" target="_blank" rel="noopener noreferrer">Read source ↗</a>`:''}`;
+}
+
+// Keep the card inside the viewport while its leader follows the actual dot position.
+export function eventCardPosition(x,y,width,height,cardWidth,cardHeight) {
+  const inset=12,gap=32;
+  const fitsRight=x+gap+cardWidth<=width-inset,fitsLeft=x-gap-cardWidth>=inset;
+  const preferredLeft=fitsRight?x+gap:fitsLeft?x-gap-cardWidth:x-cardWidth/2;
+  const preferredTop=fitsRight||fitsLeft?y-cardHeight/2:y-cardHeight-16>=inset?y-cardHeight-16:y+16;
+  const left=Math.max(inset,Math.min(preferredLeft,width-cardWidth-inset));
+  const top=Math.max(inset,Math.min(preferredTop,height-cardHeight-inset));
+  return {left,top,endX:Math.max(left,Math.min(x,left+cardWidth)),endY:Math.max(top,Math.min(y,top+cardHeight))};
+}
+
+export function createWireframeGlobe(host,{esc,safeUrl=url=>/^https?:\/\//i.test(url)?url:'#',onSelect=()=>{},onChange=()=>{},onError=()=>{}}={}) {
   let globe,observer,labelTimer,geography,basePaths=[],dashboards=[],hidden=new Set(),disposed=false,cityLevel,currentDistance,rotate=false,pendingFocus=false;
   let resetView={lat:25,lng:15,altitude:2.2};
   const duration=matchMedia('(prefers-reduced-motion: reduce)').matches?0:400;
@@ -153,6 +178,37 @@ export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},o
   // clustering or the dashboards change; rotation just toggles element visibility.
   let idleTimer=null,frame=null,cityRecords=[],eventRecords=[];
   const elements=new Map();
+  let selected=null,overlay,card,leader;
+  const closeCard=(restoreFocus=false)=>{
+    const button=elements.get(selected);
+    button?.classList.remove('is-selected');button?.setAttribute('aria-expanded','false');
+    selected=null;if(overlay) overlay.hidden=true;
+    if(restoreFocus) button?.focus();
+  };
+  const positionCard=()=>{
+    if(!selected||!overlay) return;
+    const button=elements.get(selected);
+    if(!button||button.hidden) {overlay.hidden=true;return;}
+    overlay.hidden=false;
+    const bounds=host.getBoundingClientRect(),dot=button.getBoundingClientRect();
+    const x=dot.left+dot.width/2-bounds.left,y=dot.top+dot.height/2-bounds.top;
+    if(x<0||y<0||x>bounds.width||y>bounds.height) {overlay.hidden=true;return;}
+    const pos=eventCardPosition(x,y,host.clientWidth,host.clientHeight,card.offsetWidth,card.offsetHeight);
+    card.style.left=`${pos.left}px`;card.style.top=`${pos.top}px`;
+    leader.setAttribute('d',`M ${x} ${y} L ${pos.endX} ${pos.endY}`);
+  };
+  const selectPoint=record=>{
+    closeCard();selected=record;
+    overlay.style.setProperty('--event-color',record.color);
+    card.innerHTML=eventCardHtml(record,esc,safeUrl);
+    card.querySelector('button').onclick=()=>closeCard(true);
+    elements.get(record)?.classList.add('is-selected');
+    elements.get(record)?.setAttribute('aria-expanded','true');
+    positionCard();onSelect(record);
+  };
+  const outsideClick=event=>{if(!event.target.closest('.globe-dot, .globe-event-card')) closeCard();};
+  const keydown=event=>{if(event.key==='Escape'&&selected) {event.preventDefault();closeCard(true);}};
+  host.addEventListener('click',outsideClick);host.addEventListener('keydown',keydown);
   const render=()=>{elements.clear();globe?.htmlElementsData([...cityRecords,...eventRecords]);applyVisibility();};
   const applyVisibility=()=>{
     if(!globe) return;
@@ -160,12 +216,15 @@ export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},o
     for(const [record,element] of elements) {
       const show=angularDistance({lat:record.lat,lon:record.lng},{lat:pov.lat,lon:pov.lng})<80;
       if(element.hidden===show) element.hidden=!show;
+      if(record.kind==='event') {element.classList.toggle('is-selected',record===selected);element.setAttribute('aria-expanded',String(record===selected));}
     }
+    positionCard();
   };
   const update=()=>{
     if(disposed) return;
     const altitude=globe?.pointOfView().altitude??resetView.altitude, distance=clusterDistance(altitude);
     currentDistance=distance;
+    closeCard();
     clusters=globePoints(dashboards,hidden,distance);
     // Several dashboards at the same spot sit side by side instead of hiding each other.
     const stacks=new Map();
@@ -203,6 +262,7 @@ export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},o
     setAutoRotate(value) {rotate=value;if(globe) globe.controls().autoRotate=rotate;},
     dispose() {
       disposed=true;observer?.disconnect();clearInterval(labelTimer);clearTimeout(idleTimer);if(frame) cancelAnimationFrame(frame);
+      host.removeEventListener('click',outsideClick);host.removeEventListener('keydown',keydown);overlay?.remove();
       globe?.controls().removeEventListener('change',cameraChange);globe?._destructor?.();globe=null;
     },
   };
@@ -233,7 +293,8 @@ export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},o
             element.textContent=label;element.classList.toggle('has-count',Boolean(label));
             element.title=`${record.dashboard_name}: ${record.count} article${record.count===1?'':'s'}${record.clustered?' (nearby locations grouped)':''}`;
             element.setAttribute('aria-label',`${element.title}. Show sources`);
-            element.onclick=event=>{event.stopPropagation();onSelect(record);};
+            element.setAttribute('aria-haspopup','dialog');element.setAttribute('aria-expanded','false');
+            element.onclick=event=>{event.stopPropagation();selectPoint(record);};
           } else {
             element=document.createElement('span');element.className='globe-city';element.setAttribute('aria-hidden','true');
             const dot=document.createElement('span');dot.className='globe-city-dot';
@@ -241,6 +302,9 @@ export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},o
           }
           elements.set(record,element);return element;
         });
+      overlay=document.createElement('div');overlay.className='globe-event-overlay';overlay.hidden=true;
+      overlay.innerHTML='<svg class="globe-event-leader" aria-hidden="true"><path /></svg><section class="globe-event-card" role="dialog" aria-label="Event details" aria-live="polite"></section>';
+      host.append(overlay);card=overlay.querySelector('section');leader=overlay.querySelector('path');
       // Cap Retina rendering cost; visually indistinguishable for thin lines.
       globe.renderer().setPixelRatio(Math.min(window.devicePixelRatio||1,1.5));
       const material=globe.globeMaterial();material.color.set('#111111');material.emissive.set('#050505');material.specular.set('#000000');material.shininess=0;
@@ -250,7 +314,7 @@ export function createWireframeGlobe(host,{esc,onSelect=()=>{},onChange=()=>{},o
       globe.controls().addEventListener('change',cameraChange);cameraChange();update();
       // Programmatic camera moves/animations don't always emit control events; re-check labels periodically.
       labelTimer=setInterval(cameraChange,500);
-      observer=new ResizeObserver(()=>{if(!disposed&&host.clientWidth) globe.width(host.clientWidth).height(host.clientHeight);});observer.observe(host);
+      observer=new ResizeObserver(()=>{if(!disposed&&host.clientWidth) {globe.width(host.clientWidth).height(host.clientHeight);positionCard();}});observer.observe(host);
       return globe;
     } catch(error) {
       observer?.disconnect();clearInterval(labelTimer);globe?._destructor?.();globe=null;

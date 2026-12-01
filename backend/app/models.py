@@ -246,6 +246,21 @@ class ArticleFingerprint(Base):
     digest: Mapped[str | None] = mapped_column(String(64), index=True)
 
 
+class SourceBlock(Base):
+    """Hide a source domain for one dashboard (scope_id) or everywhere (scope_id 0).
+
+    Domain '@state_affiliated' hides every outlet on the curated state-affiliated list.
+    Additive table: older code ignores it.
+    """
+
+    __tablename__ = 'source_blocks'
+    __table_args__ = (Index('ux_source_blocks_scope_domain', 'scope_id', 'domain', unique=True),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    scope_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
+    domain: Mapped[str] = mapped_column(String(253))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
 class ArticlePir(Base):
     __tablename__ = "article_pirs"
     __table_args__ = (Index("ix_article_pirs_pir", "pir_id"),)
