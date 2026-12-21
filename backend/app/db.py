@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import get_settings
@@ -39,7 +39,26 @@ def get_db():
         s.close()
 
 
-def init_db():
+# Fixed key for pg_advisory_xact_lock. Any constant works as long as nothing
+# else in the app uses the same one.
+INIT_DB_LOCK_KEY = 7_241_903_118
+
+
+def init_db(bind=None):
+    """Create missing tables.
+
+    The api and the worker both call this at startup. On an empty PostgreSQL
+    database, two concurrent create_all calls race on the system catalogs and
+    one fails with UniqueViolation (pg_type). A transaction-scoped advisory
+    lock makes them take turns: the second caller waits, then finds the
+    tables already there and creates nothing.
+    """
     from . import models  # noqa: F401  (register tables)
 
-    Base.metadata.create_all(engine)
+    bind = engine if bind is None else bind
+    if bind.dialect.name != "postgresql":
+        Base.metadata.create_all(bind)
+        return
+    with bind.begin() as conn:
+        conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": INIT_DB_LOCK_KEY})
+        Base.metadata.create_all(conn)

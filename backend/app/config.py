@@ -25,13 +25,25 @@ class Settings(BaseSettings):
     alternative_model_max_tokens: int = Field(8192, ge=1, le=128000)
     classify_provider: Literal['anthropic', 'openai', 'deepseek', 'gemini', 'ollama'] = 'anthropic'
     summary_provider: Literal['anthropic', 'openai', 'deepseek', 'gemini', 'ollama'] = 'anthropic'
-    classify_model: str = "claude-opus-5-5"
+    classify_model: str = "claude-haiku-5-5"  # high-volume triage + classification: cheapest capable model
     classify_effort: str = "low"
-    summary_model: str = "claude-opus-5-5"
+    summary_model: str = "claude-sonnet-5-5"
     summary_effort: str = "high"
     classify_concurrency: int = 4
     classify_batch_size: int = 40  # articles enriched per worker tick
     pir_match_threshold: float = 0.5
+    # Two-step classification: a cheap headline pre-screen (many articles per call, short catalogue)
+    # decides which articles get the full, expensive classification call.
+    triage_enabled: bool = True
+    triage_batch_size: int = 25  # articles per triage call
+    triage_max_per_tick: int = 200
+    # Anthropic Message Batches (about half price, results within minutes to hours) for non-urgent
+    # classification. Urgent triage hits (priority-1 requirements) are always classified immediately.
+    classify_batch_api: bool = False
+    classify_batch_min_size: int = 10
+    # Queue a report automatically for each closed ISO week, month and quarter (months are built
+    # from their weekly reports, quarters from their months). One summary-model call per report.
+    auto_reports: bool = True
 
     # Article text extraction (GDELT only returns headlines/metadata)
     fetch_article_text: bool = True

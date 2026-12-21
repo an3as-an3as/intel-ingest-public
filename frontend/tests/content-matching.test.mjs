@@ -4,7 +4,7 @@ import {newStreamParams,contentMatchingForm,wireContentMatching} from '../conten
 import {queryPreviewText} from '../filters.js';
 
 test('new stream defaults explicitly opt into Articles and English translated content',()=>{
- assert.deepEqual(newStreamParams(),{endpoint:'articles',content_matching:'english-translated-v1',event_vocabulary_version:'optimized-v1',query_planner_version:'bounded-v1'});
+ assert.deepEqual(newStreamParams(),{endpoint:'articles',content_matching:'english-translated-v1',event_vocabulary_version:'optimized-v1',query_planner_version:'bounded-v1',gapless_paging:true,max_extra_pages_per_poll:4});
  assert.equal(newStreamParams({endpoint:'search',content_matching:'provider-default'}).endpoint,'search');
  assert.ok(contentMatchingForm().includes('value="provider-default" selected'));
  assert.ok(contentMatchingForm(newStreamParams()).includes('value="english-translated-v1" selected'));

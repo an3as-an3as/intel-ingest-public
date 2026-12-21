@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
-from ..models import Article, ArticleFingerprint, ArticleProfile, IngestRun, IngestRunArticle, IngestState, SourceProfile
+from ..models import Article, ArticleFingerprint, ArticleProfile, ArticleStory, IngestRun, IngestRunArticle, IngestState, SourceProfile
 from ..sources import SOURCES, SourceError
 from ..sources.base import FetchResult, QueryBudgetError
 from ..sources.gdelt import GdeltRateLimited
@@ -123,6 +123,15 @@ def _fetch(db, profile, params, since, now):
         return result, ' via NewsCatcher fallback' + (f" (ignored: {', '.join(dropped)})" if dropped else '')
 
 
+def story_id(value) -> str | None:
+    """NewsCatcher groups copies of one news event into a story; accept {'id': ...} or a bare id."""
+    if isinstance(value, dict):
+        value = value.get('id')
+    if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+        return str(value).strip()[:128]
+    return None
+
+
 def _store_articles(s, profile, raws, run, now):
     excludes = [x.casefold() for x in (profile.params or {}).get('exclude_keywords', []) if x.strip()]
     candidates = {}
@@ -170,6 +179,9 @@ def _store_articles(s, profile, raws, run, now):
             s.add(article)
             s.flush()
             s.add(ArticleFingerprint(article_id=article.id, version=VERSION, digest=digest))
+            story = story_id(raw.extra.get('story'))
+            if story:
+                s.add(ArticleStory(article_id=article.id, story_id=story))
             existing[url] = article
             if digest:
                 matches[digest] = article
@@ -230,13 +242,27 @@ def run_profile(s: Session, profile: SourceProfile) -> int:
             run.estimated_credits = 0
         profile.last_status = f'{run.status}: {run.error_code}; {run.new_articles} new; retry {state.retry_at:%Y-%m-%d %H:%M:%S} UTC'
     else:
+        previous = state.last_success_at
         state.last_success_at = now
         state.retry_at = None
         state.failures = 0
         profile.last_run_at = now
         run.status = 'success'
         capped = sum(bool(m.get('cap_hit')) for m in metrics)
+        missed = sum(m['missed_estimate'] for m in metrics if isinstance(m.get('missed_estimate'), int))
         warning = f'; warning: {capped} response(s) at result cap — coverage may be incomplete' if capped else ''
+        resume = getattr(raws, 'resume_from', None)
+        if resume is not None and (previous is None or resume > previous) and resume < now:
+            # Gap-free paging stopped early: the remaining matches are deferred, not lost.
+            state.last_success_at = resume
+            warning = f'; backlog: resuming from {resume:%Y-%m-%d %H:%M} UTC (~{missed} matches deferred)'
+            missed = 0
+        if capped and params.get('adaptive_polling', True) is True:
+            soon = max(15, profile.interval_minutes // 4)
+            state.retry_at = now + timedelta(minutes=soon)
+            warning += f'; polling again in {soon} min'
+        if missed:
+            warning += f'; ~{missed} provider matches not fetched'
         profile.last_status = f'ok{via}: {run.returned_articles} fetched, {run.new_articles} new{warning}'
     run.finished_at = finished
     run.duration_ms = max(0, round((time.monotonic() - started) * 1000))

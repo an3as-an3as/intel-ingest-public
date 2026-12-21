@@ -2,7 +2,8 @@ const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;
 
 export function newStreamParams(params={}) {
  return {endpoint:'articles', content_matching:'english-translated-v1',
-         event_vocabulary_version:'optimized-v1', query_planner_version:'bounded-v1', ...params};
+         event_vocabulary_version:'optimized-v1', query_planner_version:'bounded-v1',
+         gapless_paging:true, max_extra_pages_per_poll:4, ...params};
 }
 
 export function contentMatchingForm(params={}) {

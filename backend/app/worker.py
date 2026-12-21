@@ -11,8 +11,9 @@ from .db import init_db, session_scope
 from .models import SourceProfile
 from .model_settings import purpose_configured
 from .pipeline.classify import enrich_pending
+from .pir_coverage import attribute_pending
 from .pipeline.ingest import is_due, run_profile
-from .pipeline.summarize import next_pending_ids, run_summary
+from .pipeline.summarize import next_pending_ids, run_summary, schedule_calendar_reports
 from .worker_health import WorkerMonitor
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -41,6 +42,11 @@ def tick(monitor=None) -> None:
         return
     # Bound classification work so a continuous backlog cannot starve summaries/polls.
     report("summarising")
+    if summary_ready and getattr(st, 'auto_reports', False):
+        try:
+            schedule_calendar_reports(now)
+        except Exception:  # noqa: BLE001 - scheduling must never stop collection or classification
+            log.exception('calendar report scheduling failed')
     try:
         for sid in (next_pending_ids() if summary_ready else []):
             report("summarising", summary_id=sid)
@@ -51,6 +57,11 @@ def tick(monitor=None) -> None:
     if classify_ready:
         with session_scope() as s:
             enrich_pending(s)
+    try:  # local keyword attribution for coverage reports: no provider calls, never blocks collection
+        with session_scope() as s:
+            attribute_pending(s)
+    except Exception:  # noqa: BLE001
+        log.exception('keyword attribution failed')
 
 
 def main() -> None:

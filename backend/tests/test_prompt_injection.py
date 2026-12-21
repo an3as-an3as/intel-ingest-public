@@ -24,7 +24,7 @@ def _article(**kw):
         language="en",
         body="Body text.",
         description=None,
-        location_name="Copenhagen",
+        location_name="Aabenraa",
         event_type=None,
         ai_summary="A summary.",
     )

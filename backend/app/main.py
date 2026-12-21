@@ -16,19 +16,23 @@ from sqlalchemy import Text, and_, cast, delete, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from .config import get_settings
-from . import model_settings, model_providers, branding, source_policy
+from . import model_settings, model_providers, branding, noise, source_policy
+from . import collection_plan as collection_plan_module
+from . import ai_estimate
+from . import pir_coverage
+from .pipeline import llm
 from .dashboard_setup import DashboardSetupIn, compile_dashboard
 from .pipeline.classify import build_system_prompt
 from .db import get_db, init_db
-from .models import Article, ArticlePir, IngestRun, IngestRunArticle, KeywordTranslationReview, Pir, PirSet, ProfileDashboard, SourceProfile, Summary
+from .models import Article, ArticlePir, ArticleTriage, IngestRun, IngestRunArticle, KeywordTranslationReview, Pir, PirAssessment, PirFeedback, PirSet, ProfileDashboard, SourceProfile, Summary, SummaryMeta
 from .pipeline.ingest import next_poll_at, request_poll
 from .pipeline.catchup import CatchUpPreviewIn, preview_catchup
 from .pipeline.analytics import parse_window, pir_stats, set_activity, set_article_conditions
 from .pipeline.export_summary import report_export
-from .pipeline.summarize import period_bounds
+from .pipeline.summarize import period_bounds, period_kind
 from .worker_health import pipeline_health
 from .sources.gdelt import build_query as gdelt_query
-from .sources.newscatcher import build_requests as newscatcher_requests, build_q as newscatcher_query, query_budget, query_planner_version, request_credit_estimate, NEWS_API, V3_API
+from .sources.newscatcher import build_requests as newscatcher_requests, build_q as newscatcher_query, query_budget, page_budget, gapless_paging, query_planner_version, request_credit_estimate, NEWS_API, V3_API
 from .sources.event_vocabulary import summary as vocabulary_summary
 from .sources.content_matching import settings as content_matching_settings
 from .sources import keyword_translation
@@ -100,7 +104,8 @@ def ser_article(a: Article) -> dict:
         "event_type": a.event_type, "region": a.region, "countries": a.countries or [],
         "location_name": a.location_name, "lat": a.lat, "lon": a.lon, "geo_precision": a.geo_precision,
         "profile_id": a.profile_id, "error": a.error,
-        "pirs": [{"pir_id": m.pir_id, "code": m.pir.code, "score": round(m.score, 2), "rationale": m.rationale}
+        "pirs": [{"pir_id": m.pir_id, "code": m.pir.code, "title": m.pir.title, "question": m.pir.question,
+                  "score": round(m.score, 2), "rationale": m.rationale}
                  for m in sorted(a.matches, key=lambda m: -m.score)],
     }
 
@@ -129,11 +134,14 @@ def ser_profile(p: SourceProfile) -> dict:
                           "queued": bool(state and state.run_requested)}}
 
 
-def ser_summary(x: Summary, full=False) -> dict:
+def ser_summary(x: Summary, full=False, db: Session | None = None) -> dict:
+    meta = db.get(SummaryMeta, x.id) if db is not None else None
     d = {"id": x.id, "set_id": x.set_id, "period_label": x.period_label, "status": x.status,
          "period_start": x.period_start.isoformat(), "period_end": x.period_end.isoformat(),
          "article_count": x.article_count, "model": x.model, "error": x.error,
-         "created_at": x.created_at.isoformat()}
+         "created_at": x.created_at.isoformat(),
+         "kind": meta.kind if meta else "rolling", "auto": bool(meta and meta.auto),
+         "built_from": len(meta.child_ids or []) if meta else 0}
     if full:
         d.update(content=x.content, references=x.references or {})
     return d
@@ -241,6 +249,9 @@ class ReclassifyIn(BaseModel):
 def reclassify(body: ReclassifyIn, db: Session = Depends(get_db)):
     """Re-run classification (e.g. after editing PIRs) for recent articles."""
     statuses = ["enriched", "failed"] + (["irrelevant"] if body.include_irrelevant else [])
+    scope = select(Article.id).where(Article.published_at >= now() - timedelta(days=body.days), Article.status.in_(statuses))
+    # Requirements changed: earlier triage decisions no longer hold, so queued articles are screened again.
+    db.execute(delete(ArticleTriage).where(ArticleTriage.article_id.in_(scope)))
     r = db.execute(update(Article).where(Article.published_at >= now() - timedelta(days=body.days),
                                          Article.status.in_(statuses)).values(status="pending"))
     db.commit()
@@ -287,6 +298,10 @@ class ProfileIn(BaseModel):
             if not isinstance(self.params.get('query', ''), str):
                 raise ValueError('NewsCatcher query must be text')
             validate_native_filters(self.params)
+            page_budget(self.params)
+            gapless_paging(self.params)
+            if not isinstance(self.params.get('adaptive_polling', True), bool):
+                raise ValueError('adaptive_polling must be true or false')
             for key in ("source_countries", "coverage_countries"):
                 if any(c not in COUNTRIES for c in self.params.get(key, [])):
                     raise ValueError(f"{key} requires ISO country codes")
@@ -343,6 +358,9 @@ def ingest_runs(pid: int, limit: int = Query(20, ge=1, le=100), db: Session = De
              'duration_ms', 'planned_requests', 'estimated_credits', 'error_code')},
              'tracked_requests': len(r.request_metrics), 'requests': r.request_metrics,
              'cap_warnings': sum(bool(m.get('cap_hit')) for m in r.request_metrics),
+             'total_hits': (sum(m['total_hits'] for m in r.request_metrics)
+                            if r.request_metrics and all(isinstance(m.get('total_hits'), int) for m in r.request_metrics) else None),
+             'missed_estimate': sum(m['missed_estimate'] for m in r.request_metrics if isinstance(m.get('missed_estimate'), int)),
              'new_article_statuses': outcomes.get(r.id, {}),
              'new_articles_per_estimated_credit': r.new_articles / r.estimated_credits if r.estimated_credits else None,
              'cost_note': 'Nominal credit estimates, not provider billing; unknown charges remain null. '
@@ -436,6 +454,7 @@ def preview_query(body: ProfileIn, db: Session = Depends(get_db)):
         credits = sum(costs) if all(cost is not None for cost in costs) else None
         polls = math.ceil(30 * 24 * 60 / body.interval_minutes)
         request_limit, credit_limit = query_budget(body.params)
+        extra_pages = page_budget(body.params) if any(mode == 'articles' for mode, _ in batches) else 0
         return {'query': first['parameters']['q'], **first, 'requests': requests, 'request_count': len(requests),
                 'vocabulary': vocabulary_summary(body.params),
                 'query_planner_version': query_planner_version(body.params),
@@ -445,8 +464,11 @@ def preview_query(body: ProfileIn, db: Session = Depends(get_db)):
                 'translations': {'enabled': bool(body.params.get('multilingual_enabled')), 'review_id': batches.review_id,
                                  'languages': keyword_translation.target_languages(body.params) if body.params.get('multilingual_enabled') else [],
                                  'emitted_language_lanes': sorted(set(batches.lanes) - {'original'}), 'original_query_retained': True},
-                'budget': {'max_requests_per_poll': request_limit, 'max_credits_per_poll': credit_limit},
+                'budget': {'max_requests_per_poll': request_limit, 'max_credits_per_poll': credit_limit,
+                           'max_extra_pages_per_poll': extra_pages, 'gapless_paging': gapless_paging(body.params)},
                 'estimated_credits_per_poll': credits,
+                # Extra pages are only fetched for truncated /articles parts, so this is a ceiling, not a forecast.
+                'max_credits_per_poll_with_paging': credits + 5 * extra_pages if credits is not None else None,
                 'estimated_credits_per_30_days': credits * polls if credits is not None else None,
                 'estimated_requests_per_30_days': len(requests) * polls,
                 'estimated_polls_per_30_days': polls,
@@ -459,7 +481,8 @@ def preview_query(body: ProfileIn, db: Session = Depends(get_db)):
                         'The provider subscription can cap page size/history; preview makes no API calls. '
                         'Oversized preset queries are split without dropping selections. Each request consumes API quota/credits; '
                         'the article limit applies per request and results are deduplicated. '
-                        'Only one page is fetched per query part. Some fields require Enterprise access.'}
+                        'Articles streams fetch extra pages only for truncated parts, up to max_extra_pages_per_poll; '
+                        'with gapless paging, matches beyond that are deferred to the next poll. Some fields require Enterprise access.'}
     except Exception as e:
         raise HTTPException(400, str(e))
 
@@ -482,6 +505,54 @@ def update_profile(pid: int, body: ProfileIn, db: Session = Depends(get_db)):
     set_profile_dashboards(db, p, body.dashboard_ids)
     for k, v in body.model_dump(exclude={"dashboard_ids"}).items():
         setattr(p, k, v)
+    db.commit()
+    return ser_profile(p)
+
+
+class KeywordPirsIn(BaseModel):
+    keyword_pirs: dict[str, list[str]]
+
+
+@app.get("/api/profiles/{pid}/keyword-pirs")
+def get_keyword_pirs(pid: int, db: Session = Depends(get_db)):
+    """Which requirement(s) each of the stream's keywords serves. Tags never change the provider query."""
+    return collection_plan_module.load_tags(db, db.get(SourceProfile, pid) or _404())
+
+
+@app.put("/api/profiles/{pid}/keyword-pirs")
+def put_keyword_pirs(pid: int, body: KeywordPirsIn, db: Session = Depends(get_db)):
+    profile = db.get(SourceProfile, pid) or _404()
+    try:
+        return collection_plan_module.save_tags(db, profile, body.keyword_pirs)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+
+
+@app.get("/api/profiles/{pid}/noise-sources")
+def get_noise_sources(pid: int, days: int = 30, db: Session = Depends(get_db)):
+    db.get(SourceProfile, pid) or _404()
+    return {'days': days, 'sources': noise.noise_sources(db, pid, max(1, min(days, 365))),
+            'note': 'Outlets this stream collected that triage/classification always rejected and that matched no '
+                    'requirement. Exclude at the provider to free result slots, or block everywhere to stop model spend.'}
+
+
+class ExcludeSourcesIn(BaseModel):
+    domains: list[str] = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/profiles/{pid}/exclude-sources")
+def exclude_sources(pid: int, body: ExcludeSourcesIn, db: Session = Depends(get_db)):
+    p = db.get(SourceProfile, pid) or _404()
+    if p.source != 'newscatcher':
+        raise HTTPException(400, 'Provider-side source exclusion is supported for NewsCatcher streams')
+    try:
+        params = noise.add_provider_exclusions(p.params or {}, body.domains)
+        ProfileIn.model_validate({'name': p.name, 'source': p.source, 'params': params, 'enabled': p.enabled,
+                                  'interval_minutes': p.interval_minutes})
+        _profile_plan(params, db)
+    except (ValueError, ValidationError) as error:
+        raise HTTPException(400, str(error)) from None
+    p.params = params
     db.commit()
     return ser_profile(p)
 
@@ -577,6 +648,108 @@ class PirIn(BaseModel):
     indicators: str = ""
     priority: int = Field(2, ge=1, le=3)
     active: bool = True
+
+
+class CollectionPlanIn(BaseModel):
+    interval_minutes: int = Field(360, ge=5, le=1440)
+    # An analyst-edited draft to re-estimate; omitted means "draft one with the model".
+    draft: dict | None = None
+
+
+@app.post('/api/pir-sets/{sid}/collection-plan')
+def collection_plan(sid: int, body: CollectionPlanIn, db: Session = Depends(get_db)):
+    """Draft (one model call) or re-estimate (no model call) a stream that collects for this dashboard."""
+    ps = _load_set(db, sid)
+    try:
+        if body.draft is None:
+            if not model_settings.purpose_configured(db, collection_plan_module.DRAFT_PURPOSE, get_settings()):
+                raise HTTPException(400, 'The selected summary provider (used to draft plans) is not configured')
+            plan = collection_plan_module.draft_plan(db, ps)
+        else:
+            plan = collection_plan_module.plan_from(body.draft, ps)
+        profile = ProfileIn(name=f'{ps.name} collection', source='newscatcher', params=plan['params'],
+                            interval_minutes=body.interval_minutes, dashboard_ids=[sid])
+        preview = preview_query(profile, db)
+    except (ValueError, ValidationError) as error:
+        raise HTTPException(400, str(error)) from None
+    except llm.LLMError as error:
+        raise HTTPException(502, f'Could not draft a plan: {error}') from None
+    return {**plan, 'name': profile.name, 'interval_minutes': body.interval_minutes,
+            'estimate': {k: preview.get(k) for k in ('request_count', 'estimated_credits_per_poll', 'max_credits_per_poll_with_paging',
+                                                     'estimated_credits_per_30_days', 'estimated_polls_per_30_days')},
+            'query': preview.get('query'),
+            'ai_estimate': ai_estimate.estimate(db, preview.get('request_count') or 0,
+                                                preview.get('estimated_polls_per_30_days') or 0, extra_set=ps),
+            'note': 'Credits are nominal NewsCatcher prices. Extra pages are fetched only when a poll is truncated.'}
+
+
+def _ser_assessment(row: PirAssessment, db: Session) -> dict:
+    summary = db.get(Summary, row.summary_id)
+    return {'summary_id': row.summary_id, 'kind': row.kind, 'period_label': summary.period_label if summary else None,
+            'period_start': row.period_start.isoformat(), 'period_end': row.period_end.isoformat(),
+            'assessment': row.assessment, 'confidence': row.confidence, 'change': row.change,
+            'no_reporting': row.no_reporting}
+
+
+@app.get('/api/pir-sets/{sid}/coverage')
+def pir_coverage_report(sid: int, days: int = 30, db: Session = Depends(get_db)):
+    """Per-requirement and per-keyword coverage of the dashboard's tagged streams. Local data only."""
+    _load_set(db, sid)
+    return pir_coverage.coverage_report(db, sid, max(1, min(days, 365)))
+
+
+@app.get('/api/pir-sets/{sid}/answers')
+def pir_answers(sid: int, db: Session = Depends(get_db)):
+    """Each requirement's current answer (latest report), its recent history, and a collection health line."""
+    ps = _load_set(db, sid)
+    instant = now()
+    out = []
+    for p in sorted((p for p in ps.pirs if p.active), key=lambda p: (p.priority, p.code)):
+        history = db.scalars(select(PirAssessment).where(PirAssessment.pir_id == p.id)
+                             .order_by(PirAssessment.period_end.desc(), PirAssessment.id.desc()).limit(6)).all()
+        counts = {}
+        for days in (7, 28):
+            counts[days] = db.scalar(select(func.count()).select_from(ArticlePir).join(Article, Article.id == ArticlePir.article_id)
+                                     .where(ArticlePir.pir_id == p.id, Article.status == 'enriched',
+                                            Article.published_at >= instant - timedelta(days=days), dashboard_scope(sid)))
+        if counts[28] == 0:
+            health = 'silent'
+            note = 'No matches in 28 days: the requirement may be too narrow, or collection does not reach this reporting.'
+        elif counts[7] < 2:
+            health = 'quiet'
+            note = 'Fewer than 2 matches in 7 days: check scope and collection before relying on its absence.'
+        else:
+            health, note = 'ok', None
+        out.append({'pir_id': p.id, 'code': p.code, 'title': p.title, 'question': p.question, 'priority': p.priority,
+                    'current': _ser_assessment(history[0], db) if history else None,
+                    'history': [_ser_assessment(h, db) for h in history[1:]],
+                    'matches_7d': counts[7], 'matches_28d': counts[28], 'health': health, 'health_note': note})
+    return {'set_id': sid, 'answers': out}
+
+
+class FeedbackIn(BaseModel):
+    pir_id: int
+    verdict: Literal['confirm', 'reject'] | None
+
+
+@app.put('/api/articles/{aid}/feedback')
+def article_feedback(aid: int, body: FeedbackIn, db: Session = Depends(get_db)):
+    """Analyst verdict on a match. Reject removes the match and keeps it removed on reclassification."""
+    article = db.get(Article, aid) or _404()
+    db.get(Pir, body.pir_id) or _404()
+    row = db.get(PirFeedback, (aid, body.pir_id))
+    if body.verdict is None:
+        if row:
+            db.delete(row)
+    elif row:
+        row.verdict = body.verdict
+    else:
+        db.add(PirFeedback(article_id=aid, pir_id=body.pir_id, verdict=body.verdict))
+    if body.verdict == 'reject':
+        # The article stays a relevant event; it just no longer counts towards this requirement.
+        db.execute(delete(ArticlePir).where(ArticlePir.article_id == article.id, ArticlePir.pir_id == body.pir_id))
+    db.commit()
+    return {'article_id': aid, 'pir_id': body.pir_id, 'verdict': body.verdict}
 
 
 def _load_set(db: Session, sid: int) -> PirSet:
@@ -806,7 +979,7 @@ class SummaryIn(BaseModel):
 @app.get("/api/pir-sets/{sid}/summaries")
 def list_summaries(sid: int, db: Session = Depends(get_db)):
     rows = db.scalars(select(Summary).where(Summary.set_id == sid).order_by(Summary.created_at.desc()).limit(50))
-    return [ser_summary(x) for x in rows]
+    return [ser_summary(x, db=db) for x in rows]
 
 
 @app.post("/api/pir-sets/{sid}/summaries")
@@ -819,8 +992,10 @@ def create_summary(sid: int, body: SummaryIn, db: Session = Depends(get_db)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     x = Summary(set_id=sid, period_label=label, period_start=start, period_end=end)
-    db.add(x); db.commit()
-    return ser_summary(x)
+    db.add(x); db.flush()
+    db.add(SummaryMeta(summary_id=x.id, kind=period_kind(body.period), auto=False, child_ids=[]))
+    db.commit()
+    return ser_summary(x, db=db)
 
 
 def summary_references(summary: Summary, db: Session) -> dict:
@@ -845,7 +1020,7 @@ def summary_references(summary: Summary, db: Session) -> dict:
 @app.get("/api/summaries/{xid}")
 def get_summary(xid: int, db: Session = Depends(get_db)):
     summary = db.get(Summary, xid) or _404()
-    return {**ser_summary(summary, full=True), 'references': summary_references(summary, db)}
+    return {**ser_summary(summary, full=True, db=db), "references": summary_references(summary, db)}
 
 
 @app.get('/api/summaries/{xid}/export')
@@ -882,12 +1057,16 @@ def retry_summary(xid: int, db: Session = Depends(get_db)):
         raise HTTPException(400, 'The selected summary provider is not configured')
     row.status, row.error = 'pending', None
     db.commit()
-    return ser_summary(row)
+    return ser_summary(row, db=db)
 
 
 @app.delete("/api/summaries/{xid}")
 def delete_summary(xid: int, db: Session = Depends(get_db)):
-    db.delete(_editable_summary(db, xid)); db.commit()
+    row = _editable_summary(db, xid)
+    # Explicit, so it also holds where the database does not enforce ON DELETE CASCADE.
+    db.execute(delete(PirAssessment).where(PirAssessment.summary_id == row.id))
+    db.execute(delete(SummaryMeta).where(SummaryMeta.summary_id == row.id))
+    db.delete(row); db.commit()
     return {"ok": True}
 
 

@@ -3,7 +3,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from app.sources.regions import REGIONS, coverage_countries
-from app.sources.options import COUNTRIES, ingestion_options
+from app.sources.options import COUNTRIES, SEARCH_COUNTRY_NAMES, ingestion_options
 from app.sources.event_vocabulary import catalog, selected_terms, settings
 from app.sources.newscatcher import build_requests, build_q
 
@@ -37,7 +37,7 @@ class RegionalFocusTests(unittest.TestCase):
         parts = build_requests(params, now - timedelta(hours=1), now, api_version='news')
         combined = ' '.join(body['q'] for _, body in parts)
         for country in coverage_countries(params):
-            self.assertIn(COUNTRIES[country], combined)
+            self.assertIn(SEARCH_COUNTRY_NAMES[country], combined)
         self.assertLessEqual(len(parts), 16)
         self.assertEqual(ingestion_options()['coverage_regions']['asia'], 'Asia')
 

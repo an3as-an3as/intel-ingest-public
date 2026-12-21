@@ -148,18 +148,23 @@ that state-media claims alone are not evidence an event occurred.
 
 ## Guided dashboard setup
 
-After creating a stream, the app opens **Set up dashboard**. For an existing stream,
-choose **Next: guided dashboard setup**, or use the navigation link.
+Setup is requirements first: you state what you need to know, then decide how to collect it.
+Open **Set up dashboard** in the navigation (it comes before Pre-ingestion). To reuse an existing
+stream in a new dashboard, choose **Use in a new dashboard** on that stream in Pre-ingestion.
 
-The wizard walks through five steps:
+The wizard walks through these steps:
 
-1. **Select streams** — reuse configured queries and schedules; paused streams stay paused.
-2. **Define the objective** — name the dashboard and explain what decision or situation it supports.
-3. **Set the scope** — describe event geography, actors/assets and dashboard-wide exclusions.
-4. **Ask specific questions** — add one or more questions, evidence/indicators, exclusions and priorities.
+1. **Define the objective** — name the dashboard and explain what decision or situation it supports.
+2. **Set the scope** — describe event geography, actors/assets and dashboard-wide exclusions.
+3. **Ask specific questions** — add one or more questions, evidence/indicators, exclusions and priorities.
    Each question becomes a dashboard card (a Priority Intelligence Requirement, or PIR).
-5. **Review & launch** — inspect the compiled model instructions, choose whether to analyse
+4. **Choose collection** — draft a new stream from the questions (recommended; see below), and/or
+   also analyse configured streams; paused streams stay paused.
+5. **Review & create** — inspect the compiled model instructions, choose whether to analyse
    already-collected articles (24 hours–90 days), acknowledge API usage, then create the dashboard.
+6. **Draft the stream** (only when drafting was chosen) — the collection plan opens and drafts
+   keywords straight away. Review and create the stream, or **Skip for now** and draft it later via
+   *Collection plan* on the dashboard.
 
 Answers are compiled directly into the PIR catalogue used by the classifier; no separate
 model call or API credits are needed to draft/preview the instructions. The classifier scores
@@ -182,6 +187,72 @@ The worker and selected classification provider must be configured for classific
 paused and no articles are already collected, enable them in Pre-ingestion to get reporting.
 Wizard answers survive Back/Continue and navigation within the page, but unsaved drafts are
 not retained after a browser reload.
+
+## Requirements first: from question to collection
+
+The quickest setup starts from the decision you support, not from search terms:
+
+1. **Guided dashboard setup** (`#/setup`): describe the objective and the questions (PIRs).
+   Leave **Draft a stream from my questions** ticked.
+2. **Collection plan** (the last setup step; later via *Collection plan* on the dashboard or
+   *Draft a stream for …* in Pre-ingestion): one call to the summary model (Settings → Models;
+   it is stronger than the classification model, and a plan is drafted only once per stream) proposes broad English keywords, optional exclusions and,
+   only when your scope names them, event countries. NewsCatcher's Articles endpoint also matches
+   English translations of foreign-language articles, so English keywords reach non-English reporting.
+   Edit the draft freely; **Update estimate** re-prices it without a model call.
+   Keywords are drafted per requirement (at least 2 each, shared fairly when the 30-keyword cap is
+   reached). Under **Keywords per requirement**, tick which requirement(s) each keyword serves; a
+   warning lists requirements with fewer than 2. The tags only label keywords for coverage reporting:
+   the search sent to NewsCatcher is the same OR list and costs nothing extra.
+3. The estimate shows requests per poll, credits per poll (and the ceiling when extra pages are
+   needed) and credits per 30 days at the chosen polling rate. The stream is created **paused**
+   unless you tick *Start collecting now*. An optional free GDELT lane uses the same core keywords.
+4. Once a tagged stream has collected and classified articles, **Coverage of the current streams** on
+   the plan page shows, per requirement over the last 30 days: how many articles its keywords
+   collected, how many of those answered it, its answers in total, answers that came from other
+   keywords, and noise (collected but answering nothing). *Keyword yield* lists each keyword's
+   articles and how many answered the requirement it serves; a keyword with zero yield is a candidate
+   to drop. Each requirement row on the dashboard shows the same in one line.
+   Keywords are matched locally in the title, description, body and English AI summary, with no
+   extra credits or model calls. Articles that contain none of the keywords (usually foreign-language
+   ones the provider matched through its own translation) are counted separately as unattributed.
+
+### Coverage: paging and gap-free collection
+
+A NewsCatcher request returns at most one page (100 articles). When a poll has more matches:
+
+* **Extra pages per poll** (default 4, max 20; 5 credits each) are fetched only for truncated requests.
+* **Gap-free** (on for new streams) fetches oldest first, so if matches still remain, the next poll
+  resumes from the newest article it got instead of skipping the backlog.
+* **Poll again sooner** shortens the wait after a truncated poll (a quarter of the interval, min 15 min).
+
+`docker compose exec api python -m app.truncation_report --days 7` lists which polls were cut, extra pages used and matches deferred.
+
+### Cost controls in the classifier
+
+* **Headline triage** (`TRIAGE_ENABLED`, default on): a cheap pre-screen sends batches of 25
+  headlines with a compact requirement list to the classification model; clear misses are marked
+  irrelevant without fetching text or a full classification. Errors keep the article (fail open).
+* **One classification per story**: articles NewsCatcher groups into the same story reuse the first
+  classified article's result ("Same story as [A123]").
+* **Batch API** (`CLASSIFY_BATCH_API`, default off): non-urgent articles are classified through
+  Anthropic's Message Batches API at about half price, with results within hours. Urgent items
+  (flagged by triage) are classified immediately.
+* **Noisy outlets**: each saved stream lists outlets that were ≥95% irrelevant over 30 days
+  (min. 15 articles) with no requirement match. *Exclude at provider* adds them to `not_sources`;
+  *Block everywhere* stops classifying them on all streams.
+
+### Reports and current answers
+
+Weekly (ISO week), monthly and quarterly reports are written automatically after each period
+closes (`AUTO_REPORTS`). A month is synthesised from its weekly reports and a quarter from its
+months, so long periods stay cheap and consistent. Each report states, per requirement, an
+assessment with confidence and the **change since the last period**. The dashboard's
+**Current answers** panel shows the latest answer per requirement, earlier answers, and a health line:
+*silent* (no matches in 28 days) or *quiet* (fewer than 2 this week) means collection may not reach it.
+
+Use ✓/✗ on a requirement match to confirm or reject it. Rejections are removed and never re-added
+on reclassification; recent confirmed and rejected headlines are shown to the classifier as examples.
 
 ## How it works
 
@@ -307,11 +378,14 @@ same app authentication and do not trigger a new model call.
 | `NEWSCATCHER_API` | `news` | `news` for keys from platform.newscatcherapi.com, `v3` for Enterprise v3 keys |
 | `NEWSCATCHER_EFFORT` | `low` | Credits per search: low 1, medium 5, high 10 |
 | `APP_PASSWORD` | – | Shared password (HTTP Basic, any username). Set it before exposing the app |
-| `CLASSIFY_MODEL` / `CLASSIFY_EFFORT` | `claude-opus-5-5` / `low` | Defaults; choose actual discovered IDs. Alternative providers require effort `auto`; check current provider pricing |
-| `SUMMARY_MODEL` / `SUMMARY_EFFORT` | `claude-opus-5-5` / `high` | |
+| `CLASSIFY_MODEL` / `CLASSIFY_EFFORT` | `claude-haiku-5-5` / `low` | Defaults; choose actual discovered IDs. Alternative providers require effort `auto`; check current provider pricing |
+| `SUMMARY_MODEL` / `SUMMARY_EFFORT` | `claude-sonnet-5-5` / `high` | |
 | `PIR_MATCH_THRESHOLD` | `0.5` | |
 | `FETCH_ARTICLE_TEXT` / `ARTICLE_TEXT_MAX_CHARS` | `true` / `6000` | Body text is cut to this length before classification |
 | `CLASSIFY_CONCURRENCY` / `CLASSIFY_BATCH_SIZE` | `4` / `40` | |
+| `TRIAGE_ENABLED` / `TRIAGE_BATCH_SIZE` | `true` / `25` | Headline pre-screen before full classification |
+| `CLASSIFY_BATCH_API` / `CLASSIFY_BATCH_MIN_SIZE` | `false` / `10` | Anthropic Message Batches for non-urgent articles (about half price, slower) |
+| `AUTO_REPORTS` | `true` | Write week/month/quarter reports automatically when periods close |
 | `MAP_TILE_URL` | OpenStreetMap | Legacy API setting; wireframe dashboard maps no longer request map tiles |
 
 For refusals, Opus/Sonnet models use Anthropic's server-side fallback (`fallbacks: "default"`),

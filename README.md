@@ -108,6 +108,21 @@ article, and each stream poll is one or more paid searches. Previews show reques
 before you save. Article text and your requirement wording are sent to the AI provider you choose; a local
 Ollama model keeps inference on your own hardware. Check each provider's terms and pricing.
 
+### Batch classification (Anthropic only)
+
+Set `CLASSIFY_BATCH_API=true` in `.env` to send non-urgent classification through Anthropic's Message Batches
+API, which Anthropic bills at about half the normal price. It is off by default.
+
+- **What waits:** articles that pass triage are collected until at least `CLASSIFY_BATCH_MIN_SIZE` (default 10)
+  are waiting, or the oldest has waited two hours, and are then submitted as one batch. Results usually arrive
+  within minutes, but can take hours.
+- **What does not wait:** triage hits on urgent (priority-1) requirements are still classified immediately.
+- **Applies to:** classification only, and only when `CLASSIFY_PROVIDER` is `anthropic`. Triage and reports
+  are unchanged.
+- **Turning it on or off:** edit `.env`, then recreate the containers with `docker compose up -d api worker`.
+  A plain restart does not reread `.env`. Articles already submitted in a batch are still collected after you
+  turn it off.
+
 ## Documentation
 
 | Guide | |

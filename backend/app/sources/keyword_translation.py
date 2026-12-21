@@ -19,7 +19,7 @@ from sqlalchemy import select
 from ..config import get_settings
 from ..models import KeywordTranslationCache, KeywordTranslationReview, utcnow
 from .event_vocabulary import selected_terms, settings as vocabulary_settings, summary as vocabulary_summary
-from .options import COUNTRIES, LANGUAGES
+from .options import LANGUAGES, SEARCH_COUNTRY_NAMES
 from .regions import coverage_countries, REGIONS
 from .newscatcher_filters import mode_for
 
@@ -87,7 +87,7 @@ def basis(params):
             'event_presets': sorted(set(params.get('event_presets', []))),
             'events': selected_terms({**params, 'event_presets': sorted(set(params.get('event_presets', [])))}),
             'coverage_countries': coverage_countries(params),
-            'place_names': [COUNTRIES[c] for c in coverage_countries(params)],
+            'place_names': [SEARCH_COUNTRY_NAMES[c] for c in coverage_countries(params)],
             'languages': sorted(set(params.get('languages', []))),
             'not_languages': params.get('native_filters', {}).get('not_lang' if mode_for(params) == 'v3' else 'not_languages', []),
             'endpoint': mode_for(params), 'targets': target_languages(params)}
@@ -135,7 +135,7 @@ def _sources(params):
     for phrase in selected_terms(params):
         rows.append({'kind': 'events', 'source': phrase, 'source_language': 'en', 'contexts': sorted(e for e, terms in by_event.items() if phrase in terms)})
     for country in coverage_countries(params):
-        rows.append({'kind': 'places', 'source': COUNTRIES[country], 'source_language': 'en', 'contexts': [country]})
+        rows.append({'kind': 'places', 'source': SEARCH_COUNTRY_NAMES[country], 'source_language': 'en', 'contexts': [country]})
     return rows
 
 

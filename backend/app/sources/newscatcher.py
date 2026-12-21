@@ -24,7 +24,7 @@ from dateutil import parser as dtparser
 
 from ..config import get_settings
 from .base import FetchResult, NewsSource, QueryBudgetError, RawArticle, SourceError
-from .options import COUNTRIES
+from .options import SEARCH_COUNTRY_NAMES
 from .event_vocabulary import selected_terms, settings as vocabulary_settings
 from .regions import coverage_countries
 from . import legacy_query_planner
@@ -52,7 +52,7 @@ def _keywords(params: dict) -> list[str]:
 def _query_groups(params):
     return [list(dict.fromkeys(_keywords(params))) if not params.get('query', '').strip() else [],
             selected_terms(params),
-            list(dict.fromkeys(COUNTRIES[c] for c in coverage_countries(params)))]
+            list(dict.fromkeys(SEARCH_COUNTRY_NAMES[c] for c in coverage_countries(params)))]
 
 
 def _render_query(params, query_groups, escape_quotes=False):
@@ -142,7 +142,9 @@ def build_request(params: dict, since: datetime, until: datetime, *, api_version
         access = plan.get('articles') or {}
         cap = int(access.get('max_articles_per_page') or 100)
         body = {'q': query, 'from_date': since.isoformat(), 'to_date': until.isoformat(),
-                'sort_by': 'published_at', 'page': 1,
+                # Gap-free paging reads oldest first, so a poll that runs out of pages resumes
+                # where it stopped instead of silently dropping the oldest matches.
+                'sort_by': '-published_at' if gapless_paging(params) else 'published_at', 'page': 1,
                 'page_size': max(1, min(int(params.get('max_records', cap)), cap, 100))}
     else:
         cap = int(plan.get('max_articles_per_page') or 20)
@@ -165,6 +167,24 @@ def build_request(params: dict, since: datetime, until: datetime, *, api_version
 
 
 MAX_REQUESTS_PER_POLL = 16
+MAX_EXTRA_PAGES_PER_POLL = 20
+DEFAULT_EXTRA_PAGES_PER_POLL = 4
+PROVIDER_RESULT_WINDOW = 1000  # /articles: page x page_size <= 1000
+
+
+def gapless_paging(params) -> bool:
+    value = params.get('gapless_paging', False)  # opt-in: keeps existing streams' payloads unchanged
+    if not isinstance(value, bool):
+        raise ValueError('gapless_paging must be true or false')
+    return value
+
+
+def page_budget(params) -> int:
+    """Extra /articles pages a poll may fetch for truncated query parts (5 credits each)."""
+    value = params.get('max_extra_pages_per_poll', DEFAULT_EXTRA_PAGES_PER_POLL)
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_EXTRA_PAGES_PER_POLL:
+        raise ValueError(f'max_extra_pages_per_poll must be an integer from 0 to {MAX_EXTRA_PAGES_PER_POLL}')
+    return value
 
 
 def query_budget(params):
@@ -307,6 +327,7 @@ def _fetch_part(result, mode, body, key, *, window_overridden=False, history_cla
               'query_hash': hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest(),
               'limit': int(body.get('limit', body.get('page_size', 0))),
               'returned': 0, 'cap_hit': False, 'status': 'error', 'estimated_credits': None,
+              'total_hits': None, 'missed_estimate': None,
               'window_overridden': window_overridden, 'history_clamped': history_clamped,
               'translation_language': language, 'translation_review_id': review_id,
               'time_parameters': {k: v for k, v in body.items() if k in {'search_window', 'from_date', 'to_date', 'from_', 'to_'}}}
@@ -335,6 +356,11 @@ def _fetch_part(result, mode, body, key, *, window_overridden=False, history_cla
         if not isinstance(rows, list):
             raise ValueError('Missing article list')
         metric.update(returned=len(rows), cap_hit=bool(metric['limit'] and len(rows) >= metric['limit']), status='success')
+        # Truncation log: the provider's own match count for this query part, when it reports one.
+        # missed_estimate = matches the provider had that this page did not return (one page per part).
+        total = payload.get('total_hits')
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            metric.update(total_hits=total, missed_estimate=max(0, total - len(rows)))
         return rows
     except Exception as exc:
         code = f'HTTP_{response.status_code}' if response is not None and response.status_code != 200 else type(exc).__name__
@@ -374,6 +400,29 @@ def _append_articles(result, rows, until, *, legacy=False):
         seen[a[url_key]] = result[-1]
 
 
+def _has_more(first, fetched, body, page):
+    total, size = first.get('total_hits'), int(body.get('page_size') or 0)
+    return (isinstance(total, int) and size > 0 and fetched == page * size and total > fetched
+            and (page + 1) * size <= PROVIDER_RESULT_WINDOW)
+
+
+def _finish_part(result, first, body, fetched, pages, rows, until):
+    """Record what one query part collected across pages; set a resume point if it stayed truncated."""
+    first.update(pages=pages, returned_total=fetched)
+    total = first.get('total_hits')
+    if not isinstance(total, int):
+        return
+    missed = max(0, total - fetched)
+    first.update(missed_estimate=missed, cap_hit=missed > 0)
+    if not missed or body.get('sort_by') != '-published_at' or not rows:
+        return
+    # Oldest-first: everything up to the newest fetched article is collected; the next poll resumes there.
+    newest = max(_parse_dt(r.get('published_at'), until) for r in rows if isinstance(r, dict))
+    first['resume_from'] = newest.isoformat()
+    current = getattr(result, 'resume_from', None)
+    result.resume_from = newest if current is None else min(current, newest)
+
+
 class NewsCatcherSource(NewsSource):
     name = "newscatcher"
 
@@ -409,13 +458,31 @@ class NewsCatcherSource(NewsSource):
         native = params.get('native_filters', {})
         overridden = bool(set(native) & {'search_window', 'from_date', 'to_date', 'from_', 'to_'})
         requested_minutes = max(1, math.ceil((until - since).total_seconds() / 60))
+        extra_pages = page_budget(params)
+        _, credit_limit = query_budget(params)
+        spent = sum(request_credit_estimate(mode, body) or 0 for mode, body in batches)
         for index, (mode, body) in enumerate(batches):
             clamped = (mode == 'search' and not overridden and str(body.get('search_window', '')).endswith('m')
                        and int(body['search_window'][:-1]) < requested_minutes)
-            rows = _fetch_part(out, mode, body, key, window_overridden=overridden, history_clamped=clamped,
-                               language=getattr(batches, 'lanes', ['original'] * len(batches))[index],
-                               review_id=getattr(batches, 'review_id', None))
+            lane = dict(window_overridden=overridden, language=getattr(batches, 'lanes', ['original'] * len(batches))[index],
+                        review_id=getattr(batches, 'review_id', None))
+            rows = _fetch_part(out, mode, body, key, history_clamped=clamped, **lane)
             _append_articles(out, rows, until)
+            if mode != 'articles':
+                continue
+            first, fetched, page, collected = out.request_metrics[-1], len(rows), 1, list(rows)
+            while (extra_pages > 0 and rows and _has_more(first, fetched, body, page)
+                   and (credit_limit is None or spent + 5 <= credit_limit)):
+                page += 1
+                rows = _fetch_part(out, mode, {**body, 'page': page}, key, **lane)
+                out.request_metrics[-1].update(page=page, continuation_of=first['part'], total_hits=None,
+                                               missed_estimate=None, cap_hit=False)
+                extra_pages -= 1
+                spent += 5
+                _append_articles(out, rows, until)
+                fetched += len(rows)
+                collected += rows
+            _finish_part(out, first, body, fetched, page, collected, until)
         return out
 
     # ---- legacy v3 (Enterprise) ----

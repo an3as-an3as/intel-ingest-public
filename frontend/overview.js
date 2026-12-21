@@ -42,7 +42,7 @@ export async function renderOverview({api,view,esc,safeUrl,sparkline,trendBadge,
       <label class="inline overview-toggle"><input type="checkbox" ${hidden.has(d.id)?'':'checked'} aria-label="Show ${esc(d.name)} on globe"><span class="dashboard-swatch"></span><b>${esc(d.name)}</b></label>
       <div class="row"><span class="overview-count">${d.count}</span><span class="spacer"></span>${trendBadge(d)}</div>
       <p class="small muted">articles · ${labels[data.window].toLowerCase()} · previous ${d.previous_count} · ${d.pir_count} active PIRs</p>
-      <div class="spark"></div><p class="small faint">${d.geolocated_count} geolocated · ${d.unlocated_count} without coordinates${d.points_truncated?' · globe partially shown':''}</p><a class="small" href="#/dash/${d.id}">Open dashboard →</a></section>`).join('')||'<div class="card pad"><p>No dashboards yet.</p><a href="#/ingestion">Configure a stream</a>, then <a href="#/setup">set up your first dashboard</a>.</div>';
+      <div class="spark"></div><p class="small faint">${d.geolocated_count} geolocated · ${d.unlocated_count} without coordinates${d.points_truncated?' · globe partially shown':''}</p><a class="small" href="#/dash/${d.id}">Open dashboard →</a></section>`).join('')||'<div class="card pad"><p>No dashboards yet. Start with what you need to know: <a href="#/setup">set up your first dashboard</a>. You write the questions, then the app drafts a news stream to answer them.</p></div>';
     cards.querySelectorAll('[data-dashboard]').forEach((card,index)=>{
       sparkline(card.querySelector('.spark'),data.dashboards[index].series);
       card.querySelector('input').onchange=e=>{

@@ -165,6 +165,28 @@ class CollectionReliabilityTests(unittest.TestCase):
         self.assertEqual(self.db.scalar(select(func.count()).select_from(ArticleProfile)), 2)
         self.assertIsNone(self.latest().estimated_credits)  # uninstrumented adapter is not zero-cost
 
+    def test_truncation_log_records_provider_total_hits(self):
+        rows = [{'url': f'https://example.test/t{i}', 'title': f'Port strike update number {i}'} for i in range(2)]
+        full = SimpleNamespace(status_code=200, headers={}, json=lambda: {'results': rows, 'total_hits': 250})
+        legacy = response(rows[:1])  # no total_hits reported (e.g. /search)
+        self.native_poll([full, legacy])
+        run = self.latest()
+        first, second = run.request_metrics
+        self.assertEqual((first['total_hits'], first['missed_estimate']), (250, 248))
+        self.assertEqual((second['total_hits'], second['missed_estimate']), (None, None))
+        self.assertIn('~248 provider matches not fetched', self.profile.last_status)
+        api = self.client.get(f'/api/profiles/{self.profile.id}/ingest-runs').json()[0]
+        self.assertIsNone(api['total_hits'])  # one part unmeasured, so no run total
+        self.assertEqual(api['missed_estimate'], 248)
+
+    def test_truncation_log_ignores_malformed_total_hits(self):
+        rows = [{'url': 'https://example.test/m', 'title': 'Border closure reported overnight'}]
+        bad = SimpleNamespace(status_code=200, headers={}, json=lambda: {'results': rows, 'total_hits': '9000'})
+        neg = SimpleNamespace(status_code=200, headers={}, json=lambda: {'results': [], 'total_hits': True})
+        self.native_poll([bad, neg])
+        self.assertTrue(all(m['total_hits'] is None for m in self.latest().request_metrics))
+        self.assertNotIn('provider matches not fetched', self.profile.last_status)
+
     def native_poll(self, responses, at=NOW):
         source = NewsCatcherSource()
         settings = SimpleNamespace(newscatcher_api='news', newscatcher_api_key='fixture-only-secret', newscatcher_effort='low')

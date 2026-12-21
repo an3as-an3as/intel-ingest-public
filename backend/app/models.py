@@ -149,12 +149,49 @@ class ProfileDashboard(Base):
     set_id: Mapped[int] = mapped_column(ForeignKey("pir_sets.id", ondelete="CASCADE"), primary_key=True)
 
 
+class KeywordPirTag(Base):
+    """Which requirement(s) a stream keyword was chosen for.
+
+    Kept outside SourceProfile.params on purpose: tags never change the provider query or the
+    params config hash, so tagging or re-tagging a stream cannot alter what is collected.
+    """
+
+    __tablename__ = 'keyword_pir_tags'
+    profile_id: Mapped[int] = mapped_column(ForeignKey('source_profiles.id', ondelete='CASCADE'), primary_key=True)
+    term: Mapped[str] = mapped_column(String(60), primary_key=True)
+    pir_id: Mapped[int] = mapped_column(ForeignKey('pirs.id', ondelete='CASCADE'), primary_key=True, index=True)
+
+
 class ArticleProfile(Base):
     """A deduplicated article can belong to multiple ingestion streams."""
 
     __tablename__ = "article_profiles"
     article_id: Mapped[int] = mapped_column(ForeignKey("articles.id", ondelete="CASCADE"), primary_key=True)
     profile_id: Mapped[int] = mapped_column(ForeignKey("source_profiles.id", ondelete="CASCADE"), primary_key=True)
+
+
+class ArticleTermScan(Base):
+    """An article of a tagged stream was checked locally for that stream's keywords.
+
+    A scan with no hits means the provider matched on something we cannot see (usually its English
+    translation of a foreign-language article); it is reported as unattributed, never guessed.
+    """
+
+    __tablename__ = 'article_term_scans'
+    article_id: Mapped[int] = mapped_column(ForeignKey('articles.id', ondelete='CASCADE'), primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey('source_profiles.id', ondelete='CASCADE'), primary_key=True, index=True)
+    hits: Mapped[int] = mapped_column(Integer, default=0)
+    scanned_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class ArticleKeywordHit(Base):
+    """A stream keyword found in an article's text by the local matcher (no provider call)."""
+
+    __tablename__ = 'article_keyword_hits'
+    __table_args__ = (Index('ix_article_keyword_hits_profile_term', 'profile_id', 'term'),)
+    article_id: Mapped[int] = mapped_column(ForeignKey('articles.id', ondelete='CASCADE'), primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey('source_profiles.id', ondelete='CASCADE'), primary_key=True)
+    term: Mapped[str] = mapped_column(String(60), primary_key=True)
 
 
 class PirSet(Base):
@@ -290,4 +327,73 @@ class Summary(Base):
     references: Mapped[dict | None] = mapped_column(JSON)  # "A123" -> {title, url, date}
     model: Mapped[str | None] = mapped_column(String(80))
     error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+# ---- Phase 2: cheaper classification (additive tables; no existing columns change) ----
+class ArticleStory(Base):
+    """Provider story cluster for an article: one model call per story, results copied to the rest."""
+
+    __tablename__ = 'article_stories'
+    article_id: Mapped[int] = mapped_column(ForeignKey('articles.id', ondelete='CASCADE'), primary_key=True)
+    story_id: Mapped[str] = mapped_column(String(128), index=True)
+
+
+class ArticleTriage(Base):
+    """Cheap headline pre-screen. 'drop' articles never get a full classification call."""
+
+    __tablename__ = 'article_triage'
+    article_id: Mapped[int] = mapped_column(ForeignKey('articles.id', ondelete='CASCADE'), primary_key=True)
+    decision: Mapped[str] = mapped_column(String(10))  # keep | drop
+    urgent: Mapped[bool] = mapped_column(Boolean, default=False)
+    model: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class ClassifyBatchItem(Base):
+    """An article whose classification is in flight in a provider batch (discounted, asynchronous)."""
+
+    __tablename__ = 'classify_batch_items'
+    article_id: Mapped[int] = mapped_column(ForeignKey('articles.id', ondelete='CASCADE'), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(120), index=True)
+    model: Mapped[str] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+# ---- Phase 3: requirement answers and layered calendar reports (additive tables) ----
+class SummaryMeta(Base):
+    """Calendar kind of a summary (week/month/quarter or rolling) and the child reports it was built from."""
+
+    __tablename__ = 'summary_meta'
+    summary_id: Mapped[int] = mapped_column(ForeignKey('summaries.id', ondelete='CASCADE'), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(10), index=True)  # week | month | quarter | rolling
+    auto: Mapped[bool] = mapped_column(Boolean, default=False)
+    child_ids: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class PirAssessment(Base):
+    """One requirement's answer as stated in one report: the running 'current answer' history."""
+
+    __tablename__ = 'pir_assessments'
+    __table_args__ = (Index('ix_pir_assessments_pir_end', 'pir_id', 'period_end'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pir_id: Mapped[int] = mapped_column(ForeignKey('pirs.id', ondelete='CASCADE'))
+    summary_id: Mapped[int] = mapped_column(ForeignKey('summaries.id', ondelete='CASCADE'), index=True)
+    kind: Mapped[str] = mapped_column(String(10))
+    period_start: Mapped[datetime] = mapped_column(UTCDateTime())
+    period_end: Mapped[datetime] = mapped_column(UTCDateTime())
+    assessment: Mapped[str] = mapped_column(Text, default='')
+    confidence: Mapped[str | None] = mapped_column(String(10))
+    change: Mapped[str | None] = mapped_column(Text)
+    no_reporting: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)
+
+
+class PirFeedback(Base):
+    """Analyst verdict on a classifier match: confirmed matches become examples, rejected ones stay removed."""
+
+    __tablename__ = 'pir_feedback'
+    article_id: Mapped[int] = mapped_column(ForeignKey('articles.id', ondelete='CASCADE'), primary_key=True)
+    pir_id: Mapped[int] = mapped_column(ForeignKey('pirs.id', ondelete='CASCADE'), primary_key=True)
+    verdict: Mapped[str] = mapped_column(String(10))  # confirm | reject
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow)

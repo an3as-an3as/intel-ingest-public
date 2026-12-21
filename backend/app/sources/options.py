@@ -12,6 +12,18 @@ LANGUAGES = {l.alpha_2: l.name for l in sorted(pycountry.languages, key=lambda l
 LANGUAGES.update({'cn': 'Chinese (simplified)', 'tw': 'Chinese (traditional)', 'zh': 'Chinese (provider alias)'})
 COUNTRIES = {c.alpha_2: c.name for c in sorted(pycountry.countries, key=lambda c: c.name)}
 
+# Names as news text writes them. COUNTRIES keeps ISO names for display, but ISO forms such as
+# "Russian Federation" or "Korea, Republic of" almost never appear in articles, so a search on them
+# silently misses the country. Overrides cover names pycountry has no common_name for.
+_SEARCH_NAME_OVERRIDES = {
+    'RU': 'Russia', 'PS': 'Palestine', 'CD': 'DR Congo', 'TR': 'Turkey', 'CZ': 'Czech Republic',
+    'BN': 'Brunei', 'CI': 'Ivory Coast', 'CV': 'Cape Verde', 'FM': 'Micronesia', 'FK': 'Falkland Islands',
+    'VA': 'Vatican', 'VG': 'British Virgin Islands', 'VI': 'US Virgin Islands', 'MF': 'Saint Martin',
+    'SX': 'Sint Maarten', 'CC': 'Cocos Islands', 'SH': 'Saint Helena', 'BQ': 'Bonaire',
+}
+SEARCH_COUNTRY_NAMES = {c.alpha_2: _SEARCH_NAME_OVERRIDES.get(c.alpha_2) or getattr(c, 'common_name', None) or c.name
+                        for c in pycountry.countries}
+
 
 def ingestion_options():
     from .keyword_translation import metadata as translation_metadata

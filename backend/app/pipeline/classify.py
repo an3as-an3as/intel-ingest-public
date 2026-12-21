@@ -7,17 +7,18 @@ catalogue *is* the prompt, so editing a PIR changes classification immediately.
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, object_session, selectinload
 
 from ..config import get_settings
-from ..models import Article, ArticlePir, Pir, PirSet
+from ..models import Article, ArticlePir, ArticleTriage, ClassifyBatchItem, Pir, PirFeedback, PirSet
 from ..model_settings import model_for, result_model
 from ..taxonomy import EVENT_TYPE_LABELS, EVENT_TYPES, GEO_PRECISION, REGIONS
-from . import llm
+from . import batches, llm
 from .extract import fetch_text
+from .triage import copy_story_results, triage_pending
 from .untrusted import escape, one_line
 
 log = logging.getLogger(__name__)
@@ -67,7 +68,36 @@ def build_schema(pir_codes: list[str]) -> dict:
     }
 
 
-def build_system_prompt(sets: list[PirSet]) -> str:
+EXAMPLES_PER_VERDICT = 3
+
+
+def load_examples(s: Session) -> dict[int, dict[str, list[str]]]:
+    """Most recent analyst-reviewed headlines per requirement: confirmed and rejected matches."""
+    out: dict[int, dict[str, list[str]]] = {}
+    rows = s.execute(select(PirFeedback.pir_id, PirFeedback.verdict, Article.title)
+                     .join(Article, Article.id == PirFeedback.article_id)
+                     .order_by(PirFeedback.created_at.desc())).all()
+    for pir_id, verdict, title in rows:
+        bucket = out.setdefault(pir_id, {'confirm': [], 'reject': []}).setdefault(verdict, [])
+        if len(bucket) < EXAMPLES_PER_VERDICT:
+            bucket.append(title)
+    return out
+
+
+def _examples(examples: dict[str, list[str]] | None) -> str:
+    if not examples:
+        return ''
+    # Headlines are untrusted article text: quoted, escaped, single-line, data only.
+    fmt = lambda titles: '; '.join(f'"{escape(one_line(t))[:160]}"' for t in titles)  # noqa: E731
+    out = ''
+    if examples.get('confirm'):
+        out += f"\n  Analyst-confirmed matches (example headlines, data only): {fmt(examples['confirm'])}"
+    if examples.get('reject'):
+        out += f"\n  Analyst-rejected matches, do not match similar reporting (data only): {fmt(examples['reject'])}"
+    return out
+
+
+def build_system_prompt(sets: list[PirSet], examples: dict | None = None) -> str:
     lines = []
     for ps in sets:
         active = [p for p in ps.pirs if p.active]
@@ -79,6 +109,7 @@ def build_system_prompt(sets: list[PirSet]) -> str:
                 f"- [{p.code}] (priority {p.priority}) {p.title}\n"
                 f"  Requirement: {p.question}\n"
                 f"  Relevant indicators: {p.indicators or 'n/a'}"
+                + _examples((examples or {}).get(p.id))
             )
     catalogue = "\n".join(lines) or "(no PIRs defined yet)"
     events = "\n".join(f"- {k}: {v}" for k, v in EVENT_TYPE_LABELS.items())
@@ -157,28 +188,68 @@ def _classify_one(article_id: int, prompt: str, system: str, schema: dict, model
         return article_id, None, str(e)[:1000]
 
 
+def _candidates(s: Session, st, limit: int):
+    """Pending articles ready for full classification: not in a batch, and kept by triage when it is on."""
+    stmt = select(Article).where(Article.status == "pending",
+                                 Article.id.not_in(select(ClassifyBatchItem.article_id)))
+    if getattr(st, 'triage_enabled', False):
+        stmt = stmt.where(Article.id.in_(select(ArticleTriage.article_id).where(ArticleTriage.decision == 'keep')))
+    return s.scalars(stmt.order_by(Article.published_at.desc()).limit(limit)).all()
+
+
 def enrich_pending(s: Session, limit: int | None = None) -> int:
     st = get_settings()
     limit = limit or st.classify_batch_size
-    articles = s.scalars(
-        select(Article).where(Article.status == "pending").order_by(Article.published_at.desc()).limit(limit)
-    ).all()
-    if not articles:
-        return 0
-
     model_config = model_for(s, 'classify', st)
+    use_batches = bool(getattr(st, 'classify_batch_api', False)) and model_config.get('provider', 'anthropic') == 'anthropic'
+    threshold = st.pir_match_threshold
 
-    # Fetch body text where the source didn't supply it.
+    sets, codes = load_catalogue(s)
+    done = 0
+    if s.scalar(select(ClassifyBatchItem.article_id).limit(1)) is not None:
+        def apply_batch(a, out, label):
+            apply_result(a, out, codes, threshold)
+            a.model = label
+        done += batches.collect(s, apply_batch, build_schema([]))
+    done += copy_story_results(s)
+    triage_pending(s, sets, st)
+    done += copy_story_results(s)  # a triage keep may now have a classified sibling
+
+    articles = _candidates(s, st, limit * 10 if use_batches else limit)
+    if not articles:
+        return done
+    urgent = set(s.scalars(select(ArticleTriage.article_id).where(
+        ArticleTriage.article_id.in_([a.id for a in articles]), ArticleTriage.urgent.is_(True))))
+    if use_batches:
+        later = [a for a in articles if a.id not in urgent]
+        stale = later and min(a.ingested_at for a in later) < datetime.now(timezone.utc) - timedelta(hours=2)
+        if len(later) >= getattr(st, 'classify_batch_min_size', 10) or stale:
+            _fetch_bodies(st, later)
+            batches.submit(s, [(a.id, _article_prompt(a)) for a in later], build_system_prompt(sets, load_examples(s)),
+                           build_schema(sorted(codes)), model_config, result_model(model_config))
+        # Non-urgent articles wait (up to 2 h) until enough accumulate for a batch; urgent ones go now.
+        articles = [a for a in articles if a.id in urgent][:limit]
+        if not articles:
+            return done
+    return done + _classify_now(s, st, articles, sets, codes, model_config)
+
+
+def _fetch_bodies(st, articles):
     if st.fetch_article_text:
         need = [a for a in articles if not a.body]
         with ThreadPoolExecutor(max_workers=8) as ex:
             for a, (body, desc) in zip(need, ex.map(lambda a: fetch_text(a.url, st.article_text_max_chars), need)):
                 a.body = body
                 a.description = a.description or desc
-        s.flush()
 
-    sets, codes = load_catalogue(s)
-    system = build_system_prompt(sets)
+
+def _classify_now(s: Session, st, articles, sets, codes, model_config) -> int:
+
+    # Fetch body text where the source didn't supply it (only for articles that passed triage).
+    _fetch_bodies(st, articles)
+    s.flush()
+
+    system = build_system_prompt(sets, load_examples(s))
     schema = build_schema(sorted(codes))
     jobs = [(a.id, _article_prompt(a)) for a in articles]
     by_id = {a.id: a for a in articles}
@@ -214,7 +285,10 @@ def apply_result(a: Article, out: dict, codes: dict[str, int], threshold: float)
     a.enriched_at = datetime.now(timezone.utc)
 
     a.matches.clear()
-    seen = set()
+    session = object_session(a)
+    # Analyst rejections are final: reclassification never re-adds a rejected match.
+    seen = set(session.scalars(select(PirFeedback.pir_id).where(PirFeedback.article_id == a.id,
+                                                               PirFeedback.verdict == 'reject'))) if session and a.id else set()
     for m in out.get("pir_matches", []):
         pid = codes.get(m.get("pir_code"))
         score = float(m.get("score", 0))

@@ -1,4 +1,8 @@
 import { renderDashboardSetup } from './setup.js';
+import { feedbackButtonsHtml, wireFeedback } from './answers.js';
+import { buildRows, pirRowHtml, attentionSummaryHtml } from './pir-cards.js';
+import { renderCollectionPlan } from './plan.js';
+import { wireNoisePanels } from './noise.js';
 import { collectionDiagnostics, wireCollectionDiagnostics } from './collection.js';
 import { eventVocabularyForm, eventBudgetForm, readEventVocabulary, wireEventVocabulary } from './event-vocabulary.js';
 import {newStreamParams, contentMatchingForm, wireContentMatching} from './content-matching.js';
@@ -93,9 +97,9 @@ const regLabel = (k) => state.meta?.regions?.[k] || k || "Unknown";
 // ---------- nav & status ----------
 function renderNav() {
   const route = location.hash || '#/home';
-  const links = [["#/home", "Main dashboard"], ["#/ingestion", "Pre-ingestion"], ["#/setup", "Set up dashboard"], ["#/stream", "Articles"], ["#/settings", "Settings"]];
+  const links = [["#/home", "Main dashboard"], ["#/setup", "Set up dashboard"], ["#/ingestion", "Pre-ingestion"], ["#/stream", "Articles"], ["#/settings", "Settings"]];
   $("#nav").innerHTML = links
-    .map(([h, l]) => `<a href="${h}" class="${route === h || (["#/settings", "#/setup"].includes(h) && route.startsWith(h)) ? "active" : ""}">${esc(l)}</a>`)
+    .map(([h, l]) => `<a href="${h}" class="${route === h || (["#/settings", "#/setup"].includes(h) && route.startsWith(h)) || (h === "#/setup" && /^#\/plan\/\d+\/setup$/.test(route)) ? "active" : ""}">${esc(l)}</a>`)
     .join("");
   const dashboards = $('#dashboard-nav');
   if (dashboards) dashboards.innerHTML = state.sets.map(s => {
@@ -119,12 +123,12 @@ async function refreshPill() {
 }
 
 // ---------- article card ----------
-function articleCard(a, { compact = false } = {}) {
+function articleCard(a, { compact = false, feedback = false } = {}) {
   const loc = a.location_name ? `📍 ${esc(a.location_name)}` : "";
   const status = a.status !== "enriched"
     ? `<span class="chip status-${a.status}" title="${esc(a.error || "")}">${esc(a.status)}</span>` : "";
   const pirs = a.pirs.map((m) =>
-    `<span class="chip pir" title="${esc(m.rationale)}"><b>${esc(m.code)}</b> ${m.score.toFixed(2)}</span>`).join("");
+    `<span class="chip pir" title="${esc(m.rationale)}"><b>${esc(m.code)}</b> ${m.score.toFixed(2)}${feedback ? feedbackButtonsHtml(a.id, m, esc) : ''}</span>`).join("");
   return `<article class="card article">
     <h3><a href="${esc(safeUrl(a.url))}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a></h3>
     <div class="meta">
@@ -265,13 +269,12 @@ async function renderDashboard(setId) {
   dashState.focusPir = null;
   view.innerHTML = `
     <div class="dash-head">
-      <div><h1>${esc(set.name)}</h1><div class="muted">${esc(set.description)}</div><div class="small muted" id="dashboard-streams"></div></div>
+      <div><h1>${esc(set.name)}</h1><div class="muted">${esc(set.description)}</div><div class="small muted"><span id="dashboard-streams"></span> · <a href="#/plan/${set.id}">Collection plan</a></div></div>
       <span class="spacer"></span>
       <div class="seg" id="d-window">${["24h", "7d", "30d", "90d"].map((w) =>
         `<button data-w="${w}" class="${dashState.window === w ? "on" : ""}">${w}</button>`).join("")}</div>
     </div>
     <div class="card pad small" id="dashboard-processing" role="status" style="margin-bottom:14px">Checking article processing…</div>
-    <div class="pir-grid" id="pir-grid"></div>
     <div class="dash-body">
       <div class="card globe-card"><div class="row pad globe-toolbar"><h2>Event globe</h2><span class="muted small" id="map-note"></span><span class="spacer"></span>
           <button data-dashboard-globe-action="left" aria-label="Rotate globe left">←</button><button data-dashboard-globe-action="right" aria-label="Rotate globe right">→</button>
@@ -279,9 +282,15 @@ async function renderDashboard(setId) {
         <div id="map" class="wireframe-globe" role="group" aria-label="Wireframe event globe with coloured event dots. Drag to rotate, scroll to zoom, or use the buttons above."></div>
         <div class="pad small muted">Numbers show how many articles are grouped at a place; dots grow to a fixed size, then only the number increases. Zoom in to separate nearby reports. Locations are model-estimated and approximate. <span id="nogeo"></span></div>
         <div id="dashboard-globe-selection" class="pad small globe-selection" aria-live="polite">Click a dot to inspect its reports.</div></div>
-      <div class="card"><div class="row pad" style="padding-bottom:0"><h2>Reporting</h2><span class="muted small" id="list-note"></span></div>
+      <div class="card report-card"><div class="row pad" style="padding-bottom:0"><h2>Reporting</h2><span class="muted small" id="list-note"></span></div>
         <div class="dash-list" id="dash-list"></div></div>
     </div>
+    <section class="pir-section" aria-labelledby="pir-section-title">
+      <div class="row" style="margin-bottom:8px"><h2 id="pir-section-title">Intelligence requirements</h2>
+        <span class="muted small">Click a requirement's activity to filter the globe and Reporting.</span></div>
+      <div id="attn-summary"></div>
+      <div class="pir-rows" id="pir-grid"></div>
+    </section>
     <div class="card pad" id="sources-panel" style="margin-bottom:14px"></div>
     <div class="card pad" id="summaries-panel"></div>`;
 
@@ -301,7 +310,7 @@ async function renderDashboard(setId) {
     const arts = focus ? data.articles.filter((a) => a.pirs.some((m) => m.pir_id === focus)) : data.articles;
     const focusP = set.pirs.find((p) => p.id === focus);
     $("#list-note").textContent = `${arts.length} articles${focusP ? ` · ${focusP.code}` : ""}`;
-    $("#dash-list").innerHTML = arts.map((a) => articleCard(a, { compact: true })).join("")
+    $("#dash-list").innerHTML = arts.map((a) => articleCard(a, { compact: true, feedback: true })).join("")
       || `<div class="empty">No matched reporting in this window.</div>`;
 
     map.setDashboards([{id: set.id, name: set.name, points: arts}], new Set(), {focus: refocus});
@@ -318,19 +327,22 @@ async function renderDashboard(setId) {
 
   const load = async () => {
     const version = ++requestId;
-    const result = await api(`/api/dashboards/${set.id}?window=${dashState.window}`);
+    const [result, answers, coverage] = await Promise.all([
+      api(`/api/dashboards/${set.id}?window=${dashState.window}`),
+      api(`/api/pir-sets/${set.id}/answers`).then((r) => r.answers).catch(() => null),
+      api(`/api/pir-sets/${set.id}/coverage?days=30`).catch(() => null),
+    ]);
     if (!host.isConnected || version !== requestId) return;
     data = result;
     $('#dashboard-streams').textContent = data.streams.length ? `Linked streams: ${data.streams.map(p => p.name).join(', ')}` : 'All streams (no explicit links)';
+    const rows = buildRows(data.stats, answers, coverage);
+    $('#attn-summary').innerHTML = attentionSummaryHtml(rows, esc);
+    $('#attn-summary').querySelectorAll('[data-attn-jump]').forEach((a) => a.onclick = (e) => {
+      e.preventDefault(); document.getElementById(`pir-row-${a.dataset.attnJump}`)?.scrollIntoView({behavior: 'smooth', block: 'center'});
+    });
     const grid = $("#pir-grid");
-    grid.innerHTML = data.stats.map((s) => `
-      <div class="card pir-card" data-pir="${s.pir_id}" tabindex="0" role="button" aria-pressed="false">
-        <div class="row"><span class="code">${esc(s.code)}</span><span class="prio">P${s.priority}</span><span class="spacer"></span>${trendBadge(s)}</div>
-        <div class="title">${esc(s.title)}</div>
-        <div class="row" style="align-items:baseline"><span class="num">${s.count}</span>
-          <span class="prev">articles in ${dashState.window} · previous ${s.previous_count}</span></div>
-        <div class="spark"></div>
-      </div>`).join("") || `<div class="empty">This set has no active PIRs. Add some in Settings.</div>`;
+    grid.innerHTML = rows.map((row) => pirRowHtml(row, {esc, trendBadge, window: dashState.window})).join("")
+      || `<div class="empty">This set has no active PIRs. Add some in Settings.</div>`;
     grid.querySelectorAll(".pir-card").forEach((card, i) => {
       sparkline(card.querySelector(".spark"), data.stats[i].series);
       const toggle = () => { const id = Number(card.dataset.pir); dashState.focusPir = dashState.focusPir === id ? null : id; refocus = true; draw(); };
@@ -358,6 +370,7 @@ async function renderDashboard(setId) {
   await processing();
   if (!host.isConnected) return;
   renderSourcesPanel({api, esc, toast, set, windowSize: dashState.window, onChange: load}, $('#sources-panel')).catch(() => {});
+  wireFeedback($('#dash-list'), {api, toast, onChange: load});
   renderSummaries(set);
   every(10000, () => processing().catch(() => {}));
   every(30000, load);
@@ -381,14 +394,16 @@ async function renderSummaries(set) {
   panel.innerHTML = `
     <div class="row" style="margin-bottom:12px"><h2>Intelligence summaries</h2><span class="spacer"></span>
       <span class="muted small">Generate for:</span>
-      <button data-p="7d">Last week</button><button data-p="30d">Last month</button><button data-p="90d">Last quarter</button></div>
+      <button data-p="week" title="Last closed ISO week (Monday–Sunday, UTC)">Week</button><button data-p="month" title="Last closed calendar month, built from its weekly reports">Month</button><button data-p="quarter" title="Last closed quarter, built from its monthly reports">Quarter</button>
+      <span class="muted small">· rolling:</span><button data-p="7d">7 days</button><button data-p="30d">30 days</button><button data-p="90d">90 days</button></div>
+    <p class="small muted" style="margin:-4px 0 10px">Weekly, monthly and quarterly reports are written automatically when each period closes.</p>
     <div class="summaries"><div class="summary-list" id="sum-list"></div><div class="report" id="sum-view"></div></div>`;
   const list = async () => {
     const rows = await api(`/api/pir-sets/${set.id}/summaries`);
     $("#sum-list").innerHTML = rows.map((r) => `
       <button data-id="${r.id}" class="${dashState.summaryId === r.id ? "on" : ""}">
         <div><b>${esc(r.period_label)}</b></div>
-        <div class="small muted">${fmtDate(r.created_at)} · ${r.status === "done" ? `${r.article_count} reports` : esc(r.status)}</div>
+        <div class="small muted">${r.auto ? 'auto · ' : ''}${fmtDate(r.created_at)} · ${r.status === "done" ? (r.built_from ? `from ${r.built_from} ${r.kind === 'quarter' ? 'monthly' : 'weekly'} reports` : `${r.article_count} reports`) : esc(r.status)}</div>
       </button>`).join("") || `<div class="muted small">No summaries yet.</div>`;
     $("#sum-list").querySelectorAll("button").forEach((b) => (b.onclick = () => show(Number(b.dataset.id))));
     return rows;
@@ -616,7 +631,13 @@ function profileForm(p = { source: "newscatcher", params: {}, enabled: false, in
     </details>
     <details data-profile-section data-stream-step="4"><summary>Schedule and collection limits</summary>
       <label>Check for new articles</label><select name="interval_minutes">${Object.entries({...opts.intervals, [p.interval_minutes]: opts.intervals[p.interval_minutes] || `Every ${p.interval_minutes} minutes`}).map(([n, label]) => `<option value="${n}" ${Number(n) === p.interval_minutes ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
-      <div data-newscatcher ${nc ? '' : 'hidden'}>${eventBudgetForm(pr)}</div>
+      <div data-newscatcher ${nc ? '' : 'hidden'}>${eventBudgetForm(pr)}
+        <fieldset class="paging"><legend>When a poll has more matches than one page</legend>
+          <label for="pg-pages-${p.id || 'new'}">Extra pages per poll (5 credits each, only when truncated)</label>
+          <input id="pg-pages-${p.id || 'new'}" name="max_extra_pages_per_poll" type="number" min="0" max="20" value="${pr.max_extra_pages_per_poll ?? 4}">
+          <label class="inline"><input type="checkbox" name="gapless_paging" ${pr.gapless_paging ? 'checked' : ''}> Gap-free: fetch oldest first and resume the remainder next poll (Articles endpoint)</label>
+          <label class="inline"><input type="checkbox" name="adaptive_polling" ${pr.adaptive_polling === false ? '' : 'checked'}> Poll again sooner after a truncated poll</label>
+        </fieldset></div>
     <details><summary>Optional: first poll and result limits</summary><p class="small muted">Lookback sets the initial time window. The article cap applies to each request, not the entire poll; it does not guarantee complete coverage.</p><div class="grid-3">
       <div><label>First-run lookback (hours)</label><input name="lookback_hours" type="number" required min="1" max="720" value="${pr.lookback_hours ?? 24}"></div>
       <div><label>Max articles per API request / page (capped by plan; split queries can return more per poll)</label><input name="max_records" type="number" min="1" max="1000" value="${pr.max_records ?? 100}"></div>
@@ -629,7 +650,9 @@ const readProfileForm = (f) => ({
   dashboard_ids: selections(f, "dashboard_ids").map(Number),
   name: f.elements.name.value.trim(), source: f.elements.source.value, enabled: f.id === 'new-prof' ? false : f.elements.enabled.checked, interval_minutes: Number(f.elements.interval_minutes.value),
   params: {
-    ...(f.elements.source.value === 'newscatcher' ? {...readNativeFilters(f), ...readEventVocabulary(f), ...readKeywordTranslation(f), content_matching:f.elements.content_matching.value} : {}),
+    ...(f.elements.source.value === 'newscatcher' ? {...readNativeFilters(f), ...readEventVocabulary(f), ...readKeywordTranslation(f), content_matching:f.elements.content_matching.value,
+      max_extra_pages_per_poll: Number(f.elements.max_extra_pages_per_poll.value), gapless_paging: f.elements.gapless_paging.checked,
+      adaptive_polling: f.elements.adaptive_polling.checked} : {}),
     query: f.elements.source.value === 'newscatcher' ? f.elements.nc_query.value.trim() : '',
     keywords: lines(f.elements.keywords.value), themes: f.elements.source.value === 'gdelt' ? lines(f.elements.themes.value) : [], combine: f.elements.combine.value,
     source_countries: f.elements.source.value === "newscatcher" ? selections(f, "nc_countries") : lines(f.elements.source_countries.value),
@@ -653,11 +676,23 @@ async function reviewExperimentalVocabulary(form, payload) {
   return confirm(`Apply ${preview.query_planner_version} request planning, ${preview.content_matching?.mode || 'existing'} content matching, and experimental ${preview.vocabulary.version} (${preview.vocabulary.tiers.join(', ')})?\n\n${preview.request_count} requests / poll; nominal estimate ${preview.estimated_credits_per_poll ?? 'unknown'} credits / poll and ${preview.estimated_credits_per_30_days ?? 'unknown'} credits / 30 days.\n\nMultilingual targets: ${preview.translations?.languages.join(', ') || 'disabled'}; original query retained. Approved snapshot: ${preview.translations?.review_id || 'none'}.\n\n${preview.vocabulary.removed_vs_legacy.length} legacy terms removed; expanded core is not a strict superset. Retries/manual runs are extra. Cancel to inspect the complete term/query preview before applying.`);
 }
 
+// The recommended way to get a stream: requirements first, then a stream drafted from them.
+export function requirementsFirstHtml(sets) {
+  const drafts = (sets || []).map((s) => `<li><a href="#/plan/${s.id}">Draft a stream for ${esc(s.name)}</a></li>`).join('');
+  return `<div class="card pad requirements-first"><h2>Start from your requirements</h2>
+    <p>The best streams are drafted from a dashboard's questions: you state what you need to know, and the app proposes keywords for
+      each question with a credit estimate. You review everything, and the stream is created paused.</p>
+    <div class="row"><a class="btn primary" href="#/setup">Set up a dashboard</a></div>
+    ${drafts ? `<p class="small muted" style="margin-top:12px">Or draft another stream for an existing dashboard:</p><ul class="small">${drafts}</ul>` : ''}</div>`;
+}
+
 async function settingsProfiles(body, {allowCreate = false} = {}) {
   state.profiles = await api("/api/profiles");
   body.innerHTML = `<div class="stack">
-    <div class="card pad"><h2>${allowCreate ? 'Configure article streams' : 'Manage existing streams'}</h2><p class="muted small">${allowCreate ? 'Build a stream step by step, then inspect its full settings. New streams are saved paused. Unsaved answers stay while moving between steps or advanced mode, but are not retained after leaving or reloading this page.' : 'Modify saved stream filters, schedules, dashboard links and enabled status here. To create a new stream, go to Pre-ingestion.'} Polling fetches new articles, not a separate catalogue of publishers. Each poll consumes API quota; the worker checks schedules approximately once a minute.</p>${state.meta.newscatcher_configured ? '' : '<p>NewsCatcher API key is missing. Set NEWSCATCHER_API_KEY before enabling a NewsCatcher stream.</p>'}</div>
-    ${allowCreate ? `<div class="card pad"><h2>New article stream</h2><form id="new-prof">${profileForm()}<div class="qpreview mono" data-q hidden></div><div data-stream-actions class="row" style="margin-top:10px"><button type="submit" class="primary">Create stream</button> <button type="button" data-preview>Refresh request preview</button></div></form></div>` : ''}
+    <div class="card pad"><h2>${allowCreate ? 'Configure article streams' : 'Manage existing streams'}</h2><p class="muted small">${allowCreate ? 'Streams collect candidate articles; dashboards decide what is relevant. New streams are saved paused. Unsaved answers stay while moving between steps or advanced mode, but are not retained after leaving or reloading this page.' : 'Modify saved stream filters, schedules, dashboard links and enabled status here. To create a new stream, go to Pre-ingestion.'} Polling fetches new articles, not a separate catalogue of publishers. Each poll consumes API quota; the worker checks schedules approximately once a minute.</p>${state.meta.newscatcher_configured ? '' : '<p>NewsCatcher API key is missing. Set NEWSCATCHER_API_KEY before enabling a NewsCatcher stream.</p>'}</div>
+    ${allowCreate ? requirementsFirstHtml(state.sets) : ''}
+    ${allowCreate ? `<details class="card pad advanced-stream"${location.hash.includes('manual') ? ' open' : ''}><summary><h2>Advanced: build a stream by hand</h2></summary>
+      <p class="small muted">For collection that does not follow one dashboard's questions, or to fine-tune regions, developments and languages yourself.</p><form id="new-prof">${profileForm()}<div class="qpreview mono" data-q hidden></div><div data-stream-actions class="row" style="margin-top:10px"><button type="submit" class="primary">Create stream</button> <button type="button" data-preview>Refresh request preview</button></div></form></details>` : ''}
     ${!allowCreate && !state.profiles.length ? '<div class="card pad muted">No streams have been configured. <a href="#/ingestion">Create your first stream in Pre-ingestion</a>.</div>' : ''}
     ${state.profiles.length ? '<h2>Saved streams</h2>' : ''}
     ${state.profiles.map((p) => `
@@ -665,10 +700,12 @@ async function settingsProfiles(body, {allowCreate = false} = {}) {
         <div class="qpreview mono" data-q style="display:none"></div>
         <div class="row" style="margin-top:10px"><button class="primary">Save</button><button type="button" data-run ${p.enabled ? '' : 'disabled title="Enable and save this stream first"'}>Run now</button>
           <button type="button" data-preview>Preview query</button><span class="spacer"></span><button type="button" class="danger" data-del>Delete</button></div>
-        <div class="small muted" style="margin-top:8px">${p.enabled ? 'Enabled' : 'Paused'} · Last successful poll: ${p.last_run_at ? fmtDate(p.last_run_at) : "never"} · Next: ${!p.enabled ? 'paused' : p.next_run_at ? fmtDate(p.next_run_at) : 'next worker tick'} · ${esc(p.last_status || "")}<br><a href="#/stream" data-articles="${p.id}">View stream articles</a> · <a href="#/setup/${p.id}">Next: guided dashboard setup</a></div></form>${collectionDiagnostics(p)}</div>`).join("")}
+        <div class="small muted" style="margin-top:8px">${p.enabled ? 'Enabled' : 'Paused'} · Last successful poll: ${p.last_run_at ? fmtDate(p.last_run_at) : "never"} · Next: ${!p.enabled ? 'paused' : p.next_run_at ? fmtDate(p.next_run_at) : 'next worker tick'} · ${esc(p.last_status || "")}<br><a href="#/stream" data-articles="${p.id}">View stream articles</a> · <a href="#/setup/${p.id}">Use in a new dashboard</a></div></form>${collectionDiagnostics(p)}
+        <details class="small" data-noise="${p.id}" data-provider="${esc(p.source)}" style="margin-top:8px"><summary>Noisy outlets</summary><div data-noise-body>Loading…</div></details></div>`).join("")}
   </div>`;
   enhanceMultiSelects(body);
   wireCollectionDiagnostics(body, api);
+  wireNoisePanels(body, {api, esc, toast, onChange: () => settingsProfiles(body, {allowCreate})});
   body.querySelectorAll('form').forEach(f => {
     if (!f.elements.source) return;
     wireEventVocabulary(f, state.meta.ingestion_options.event_vocabularies || {});
@@ -761,6 +798,7 @@ async function route() {
     if (h === '#/home') overviewCleanup = await renderOverview({api, view, esc, safeUrl, sparkline, trendBadge, every});
     else if (h === "#/setup" || h.startsWith("#/setup/")) await renderDashboardSetup({api, state, view, esc, toast, renderNav}, h.split('/')[2]);
     else if (h.startsWith("#/dash/")) await renderDashboard(h.split("/")[2]);
+    else if (h.startsWith("#/plan/")) await renderCollectionPlan({api, state, view, esc, toast}, h.split("/")[2], h.split("/")[3] || '');
     else if (h === "#/ingestion") { view.innerHTML = '<h1 style="margin-bottom:12px">Pre-ingestion</h1><div id="ingestion-body"></div>'; await settingsProfiles($('#ingestion-body'), {allowCreate: true}); }
     else if (h.startsWith("#/settings")) await renderSettings(h.split("/")[2] || "pirs");
     else await renderStream();

@@ -31,7 +31,7 @@ export async function renderModelSettings({api,state,esc,toast},body) {
    <p class="small muted">Refresh discovers models without inference or article text. Save verifies discovery/access, not output quality; some listed models may not support this task. Unsupported or malformed output fails closed. There is no automatic cross-provider fallback. Existing results are not reprocessed. Cloud inference may incur costs; local models use your hardware.</p>
    <p class="small muted">Ollama needs an explicit OLLAMA_BASE_URL reachable from the app. Container localhost is not the host computer. See the portable setup guide in docs/model-providers.md.</p>
    <p role="status" data-model-notice>${esc(notice)}</p></div>
-   <form class="card pad" id="model-settings"><div class="grid-2">${[['classify','Article classification'],['summary','Intelligence summaries']].map(([p,label])=>{
+   <form class="card pad" id="model-settings"><div class="grid-2">${[['classify','Article classification'],['summary','Intelligence summaries and collection plans']].map(([p,label])=>{
     const choice=draft[p], options=new Map((catalogues.get(choice.provider)||[]).map(m=>[m.id,m]));
     if(choice.model&&!options.has(choice.model))options.set(choice.model,{id:choice.model,name:'Saved/current — refresh to verify'});
     return `<section><h2>${label}</h2><label>Provider</label><select name="${p}_provider">${Object.entries(providers).map(([id,info])=>`<option value="${esc(id)}" ${choice.provider===id?'selected':''}>${esc(info.label)}${info.configured?'':' — not configured'}</option>`).join('')}</select>
