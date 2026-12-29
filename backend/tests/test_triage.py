@@ -92,6 +92,43 @@ class TriageTests(unittest.TestCase):
         self.assertEqual((a.status, b.status), ('enriched', 'enriched'))
         self.assertEqual({t.decision for t in self.db.scalars(select(ArticleTriage))}, {'keep'})
 
+    def test_truncated_triage_retries_in_halves_instead_of_keeping_everything(self):
+        from app.pipeline.llm import LLMError
+        arts = [self.article(f'Item {i}') for i in range(4)]
+        triage_sizes = []
+
+        def fake(**kw):
+            if 'pre-screen' in kw['system']:
+                ids = [a.id for a in arts if f'id="{a.id}"' in kw['user']]
+                triage_sizes.append(len(ids))
+                if len(ids) > 2:
+                    raise LLMError('response hit max_tokens')
+                return {'items': [{'id': i, 'keep': False, 'urgent': False} for i in ids]}
+            return CLASSIFIED
+        self.run_enrich(fake)
+        self.assertEqual(triage_sizes, [4, 2, 2])
+        self.assertEqual({a.status for a in arts}, {'irrelevant'})
+        self.assertEqual({t.decision for t in self.db.scalars(select(ArticleTriage))}, {'drop'})
+
+    def test_single_truncated_item_fails_open_without_endless_retry(self):
+        from app.pipeline.llm import LLMError
+        a = self.article('Lonely item')
+        triage_calls = []
+
+        def fake(**kw):
+            if 'pre-screen' in kw['system']:
+                triage_calls.append(1)
+                raise LLMError('response hit max_tokens')
+            return CLASSIFIED
+        self.run_enrich(fake)
+        self.assertEqual(len(triage_calls), 1)
+        self.assertEqual(a.status, 'enriched')
+
+    def test_token_budget_has_headroom_and_respects_cap(self):
+        from app.pipeline.triage import token_budget
+        self.assertGreaterEqual(token_budget(25, 4000), 3 * 20 * 25)  # ~20 tokens per answered item
+        self.assertEqual(token_budget(25, 1000), 1000)
+
     def test_story_copies_reuse_classification_without_a_model_call(self):
         first = self.article('Port closed (wire)', story='s-1')
         self.run_enrich(lambda **kw: {'items': [{'id': first.id, 'keep': True, 'urgent': False}]}

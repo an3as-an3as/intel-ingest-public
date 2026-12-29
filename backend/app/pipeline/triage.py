@@ -72,6 +72,30 @@ def _item(a: Article) -> str:
             f' ({one_line(a.source_country) or "?"}, {one_line(a.language) or "?"})\nsnippet: {snippet}\n</item>')
 
 
+def token_budget(n: int, cap: int) -> int:
+    """Output budget for a triage call on n items. A typical answer is ~20 tokens per item, but the
+    model sometimes runs long, so leave about 3x headroom; the cap is the purpose's configured maximum."""
+    return min(cap, 256 + 60 * n)
+
+
+def _screen(config: dict, system: str, chunk: list[Article]) -> dict:
+    """Answers by article id. A truncated answer is retried as two halves so one long response does not
+    send the whole chunk unscreened to full classification; any other failure fails open."""
+    try:
+        out = llm.call_json(model=config['model'], provider=config.get('provider', 'anthropic'),
+                            effort=config['effort'], system=system, schema=SCHEMA,
+                            user='\n'.join(_item(a) for a in chunk),
+                            max_tokens=token_budget(len(chunk), config['max_tokens']))
+        return {i['id']: i for i in out.get('items', []) if isinstance(i, dict)}
+    except Exception as error:  # noqa: BLE001 - fail open: classify fully rather than lose articles
+        if 'max_tokens' in str(error) and len(chunk) > 1:
+            half = len(chunk) // 2
+            log.info('triage hit max_tokens for %s articles, retrying in halves', len(chunk))
+            return {**_screen(config, system, chunk[:half]), **_screen(config, system, chunk[half:])}
+        log.warning('triage failed for %s articles, keeping all: %s', len(chunk), error)
+        return {}
+
+
 def _in_flight():
     return select(ClassifyBatchItem.article_id)
 
@@ -121,14 +145,7 @@ def triage_pending(s: Session, sets: list[PirSet], st=None) -> int:
     size = max(1, getattr(st, 'triage_batch_size', 25))
     for start in range(0, len(articles), size):
         chunk = articles[start:start + size]
-        try:
-            out = llm.call_json(model=config['model'], provider=config.get('provider', 'anthropic'),
-                                effort=config['effort'], system=system, schema=SCHEMA,
-                                user='\n'.join(_item(a) for a in chunk), max_tokens=min(config['max_tokens'], 64 + 40 * len(chunk)))
-            answers = {i['id']: i for i in out.get('items', []) if isinstance(i, dict)}
-        except Exception as error:  # noqa: BLE001 - fail open: classify fully rather than lose articles
-            log.warning('triage failed for %s articles, keeping all: %s', len(chunk), error)
-            answers = {}
+        answers = _screen(config, system, chunk)
         for a in chunk:
             answer = answers.get(a.id)
             keep = answer is None or answer.get('keep') is not False
